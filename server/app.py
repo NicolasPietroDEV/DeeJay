@@ -1,19 +1,435 @@
+import json
+import os
 import shutil
+import subprocess
+import threading
+from pathlib import Path
 
-from fastapi import FastAPI
+import httpx
+import yaml
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import JSONResponse
+from fastapi.staticfiles import StaticFiles
 
-from server.paths import ensure_directories
+from server.commands import beet_catalog_args, yt_search_args
+from server.confidence import confidence
+from server.domain import Candidate, DeejaySettings, Release, Track
+from server.jobs import JobStore
+from server.library_index import already_in_library, mark_cataloged
+from server.musicbrainz import release_tracks, search_releases
+from server.paths import beets_dir, ensure_directories, music_dir
+from server.settings_store import (
+    apply_form,
+    ensure_config_files,
+    load_beets_text,
+    load_deejay,
+    save_beets_text,
+    save_deejay,
+)
+
+_USER_AGENT = "DeeJay/0.1 (homelab music importer)"
+_PROXY_BODY = {"error": "proxy", "detail": "Falha no proxy. Confira o campo em Ajustes."}
+_LIBRARY_FORMAT = "$mb_albumid\t$artist\t$title\t$path"
+_ROOT = Path(__file__).resolve().parents[1]
 
 
-def create_app() -> FastAPI:
+class ProxyError(Exception):
+    pass
+
+
+def _mb_get(url: str, params: dict):
+    response = httpx.get(
+        url,
+        params=params,
+        headers={"User-Agent": _USER_AGENT},
+        timeout=30,
+        follow_redirects=True,
+    )
+    response.raise_for_status()
+    return response.json()
+
+
+def _release_json(item: Release) -> dict:
+    return {
+        "mbid": item.mbid,
+        "artist": item.artist,
+        "title": item.title,
+        "year": item.year,
+        "primary_type": item.primary_type,
+        "secondary_types": list(item.secondary_types),
+        "track_count": item.track_count,
+        "matched_track": item.matched_track,
+        "already_cataloged": item.already_cataloged,
+    }
+
+
+def _candidate_json(item) -> dict:
+    if isinstance(item, Candidate):
+        return {
+            "video_id": item.video_id,
+            "url": item.url,
+            "title": item.title,
+            "channel": item.channel,
+            "duration": item.duration,
+            "confidence": item.confidence,
+        }
+    return item
+
+
+def _run(args: list[str], env=None) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        args,
+        capture_output=True,
+        text=True,
+        check=False,
+        stdin=subprocess.DEVNULL,
+        env=env,
+    )
+
+
+class Deps:
+    def __init__(self):
+        self.beets = beets_dir()
+
+    def search(self, query):
+        releases, hidden = search_releases(query, _mb_get, self.settings())
+        return mark_cataloged(releases, self.album_ids()), hidden
+
+    def tracks(self, mbid):
+        return release_tracks(mbid, _mb_get)
+
+    def candidates(self, track, query, proxy):
+        result = _run(yt_search_args(query, proxy or ""))
+        stderr = result.stderr or ""
+        if result.returncode != 0 and "proxy" in stderr.lower():
+            raise ProxyError(stderr)
+        if result.returncode != 0 or not result.stdout:
+            return []
+        try:
+            entries = json.loads(result.stdout).get("entries") or []
+        except json.JSONDecodeError:
+            return []
+        found = []
+        for entry in entries:
+            if not entry:
+                continue
+            if len(found) == 5:
+                break
+            video_id = str(entry.get("id") or "")
+            raw = str(entry.get("webpage_url") or entry.get("url") or "")
+            if raw.startswith("http"):
+                url = raw
+            elif video_id:
+                url = f"https://music.youtube.com/watch?v={video_id}"
+            else:
+                continue
+            title = entry.get("title") or ""
+            channel = entry.get("channel") or entry.get("uploader") or ""
+            duration = entry.get("duration")
+            duration = None if duration is None else float(duration)
+            found.append(Candidate(
+                video_id=video_id,
+                url=url,
+                title=title,
+                channel=channel,
+                duration=duration,
+                confidence=confidence(
+                    track.title, track.artist, track.length_seconds, title, channel, duration,
+                ),
+            ))
+        return found
+
+    def library_lines(self):
+        result = _run(["beet", "ls", "-a", "-f", _LIBRARY_FORMAT])
+        return [line for line in (result.stdout or "").splitlines() if line.strip()]
+
+    def track_lines(self):
+        result = _run(["beet", "ls", "-f", "mb_trackid:$mb_trackid\t$artist\t$title\t$path"])
+        return [line for line in (result.stdout or "").splitlines() if line.strip()]
+
+    def album_ids(self):
+        return {line.split("\t", 1)[0] for line in self.library_lines() if line.split("\t", 1)[0]}
+
+    def settings(self):
+        return load_deejay(self.beets)
+
+    def save_settings(self, settings: DeejaySettings):
+        save_deejay(self.beets, settings)
+
+    def beets_text(self):
+        return load_beets_text(self.beets)
+
+    def save_beets_text(self, text: str):
+        save_beets_text(self.beets, text)
+
+    def run_command(self, args):
+        return _run(args).returncode
+
+    def catalog_done(self):
+        return (self.beets / "catalog.done").is_file()
+
+
+def create_app(deps=None) -> FastAPI:
     missing = [name for name in ("beet", "yt-dlp") if shutil.which(name) is None]
     if missing:
         raise RuntimeError(f"missing tools: {', '.join(missing)}")
+    music = music_dir()
+    beets = beets_dir()
     ensure_directories()
+    ensure_config_files(music, beets)
+    store = JobStore(beets / "jobs.json")
+    store.mark_interrupted()
+    default_deps = deps is None
+    if deps is None:
+        deps = Deps()
+    lock = threading.Lock()
     app = FastAPI()
+
+    @app.exception_handler(ProxyError)
+    async def proxy_failed(_request, _exc):
+        return JSONResponse(status_code=502, content=dict(_PROXY_BODY))
+
+    def job_or_404(job_id: str) -> dict:
+        try:
+            return store.get(job_id)
+        except StopIteration:
+            raise HTTPException(status_code=404, detail="job not found") from None
+
+    def settings_payload() -> dict:
+        saved = deps.settings()
+        data = yaml.safe_load(deps.beets_text()) or {}
+        paths = data.get("paths") or {}
+        imported = data.get("import") or {}
+        match = data.get("match") or {}
+        return {
+            "music_dir": str(music),
+            "ytdlp_proxy": saved.ytdlp_proxy,
+            "prefer_albums": saved.prefer_albums,
+            "ban_compilations": saved.ban_compilations,
+            "paths": {
+                "default": paths.get("default") or "",
+                "singleton": paths.get("singleton") or "",
+                "comp": paths.get("comp") or "",
+            },
+            "duplicate_action": imported.get("duplicate_action") or "skip",
+            "write": imported.get("write", True),
+            "strong_rec_thresh": match.get("strong_rec_thresh"),
+            "medium_rec_thresh": match.get("medium_rec_thresh"),
+            "plugins": data.get("plugins") or [],
+        }
+
+    def mark_lines() -> list[str]:
+        track_lines = getattr(deps, "track_lines", None)
+        return track_lines() if track_lines else deps.library_lines()
+
+    def existing_paths(tracks: list[dict]) -> list[str]:
+        lines = mark_lines()
+        found = []
+        for track in tracks:
+            if not (track.get("selected") and track.get("url")):
+                continue
+            hit = already_in_library(
+                lines,
+                track.get("recording_id") or "",
+                track.get("artist") or "",
+                track.get("title") or "",
+            )
+            if hit and hit not in found:
+                found.append(hit)
+        return found
+
+    def duplicate_action() -> str:
+        data = yaml.safe_load(deps.beets_text()) or {}
+        return str((data.get("import") or {}).get("duplicate_action") or "skip")
+
+    def start_job(job_id: str, tracks: list[dict]) -> None:
+        def run():
+            with lock:
+                store.run_job(
+                    job_id,
+                    deps.run_command,
+                    existing_paths(tracks),
+                    duplicate_action(),
+                    deps.beets_text(),
+                    proxy=deps.settings().ytdlp_proxy,
+                )
+
+        threading.Thread(target=run, daemon=True).start()
 
     @app.get("/api/health")
     def health() -> dict:
         return {"ok": True}
 
+    @app.get("/api/search")
+    def search(q: str = ""):
+        try:
+            releases, hidden = deps.search(q)
+        except Exception as exc:
+            return JSONResponse(status_code=502, content={"error": str(exc)})
+        return {
+            "releases": [_release_json(item) for item in releases],
+            "hidden_by_ban": hidden,
+        }
+
+    @app.get("/api/releases/{mbid}")
+    def get_release(mbid: str):
+        lines = mark_lines()
+        return {"tracks": [
+            {
+                "recording_id": track.recording_id,
+                "position": track.position,
+                "title": track.title,
+                "artist": track.artist,
+                "length_seconds": track.length_seconds,
+                "already_in_library": already_in_library(
+                    lines, track.recording_id, track.artist, track.title,
+                ),
+            }
+            for track in deps.tracks(mbid)
+        ]}
+
+    @app.post("/api/releases/{mbid}/candidates")
+    def release_candidates(mbid: str):
+        proxy = deps.settings().ytdlp_proxy
+        grouped = []
+        for track in deps.tracks(mbid):
+            found = list(deps.candidates(track, f"{track.artist} {track.title}".strip(), proxy))[:5]
+            grouped.append({
+                "recording_id": track.recording_id,
+                "candidates": [_candidate_json(item) for item in found],
+            })
+        return {"tracks": grouped}
+
+    @app.post("/api/candidates/search")
+    def search_candidates(body: dict):
+        track = Track(
+            recording_id=body.get("recording_id") or "",
+            position=int(body.get("position") or 0),
+            title=body.get("title") or "",
+            artist=body.get("artist") or "",
+            length_seconds=body.get("duration", body.get("length_seconds")),
+        )
+        found = list(deps.candidates(track, body.get("query") or "", deps.settings().ytdlp_proxy))[:5]
+        return {"candidates": [_candidate_json(item) for item in found]}
+
+    @app.post("/api/jobs")
+    def create_job(body: dict):
+        tracks = body.get("tracks") or []
+        warnings = store.warnings(deps.catalog_done())
+        job = store.create_job(body.get("release_mbid") or "", tracks)
+        start_job(job["id"], tracks)
+        return {"id": job["id"], "warnings": warnings}
+
+    @app.get("/api/jobs")
+    def list_jobs():
+        return store.list_jobs()
+
+    @app.get("/api/jobs/{job_id}")
+    def get_job(job_id: str):
+        return job_or_404(job_id)
+
+    def guarded(job_id: str, method):
+        job_or_404(job_id)
+        with lock:
+            method(job_id, deps.run_command, deps.beets_text())
+        return store.get(job_id)
+
+    @app.post("/api/jobs/{job_id}/confirm-delete")
+    def confirm_delete(job_id: str):
+        return guarded(job_id, store.confirm_delete)
+
+    @app.post("/api/jobs/{job_id}/skip-duplicates")
+    def skip_duplicates(job_id: str):
+        return guarded(job_id, store.skip_duplicates)
+
+    @app.post("/api/jobs/{job_id}/retry-import")
+    def retry_import(job_id: str):
+        return guarded(job_id, store.retry_import)
+
+    @app.get("/api/library")
+    def library(q: str = ""):
+        needle = q.casefold()
+        items = []
+        for line in deps.library_lines():
+            parts = line.split("\t")
+            if len(parts) < 4:
+                continue
+            item = {
+                "album_id": parts[0],
+                "artist": parts[1],
+                "title": parts[2],
+                "path": "\t".join(parts[3:]),
+            }
+            if needle and needle not in " ".join(item.values()).casefold():
+                continue
+            items.append(item)
+        return {"items": items}
+
+    @app.get("/api/settings")
+    def get_settings():
+        return settings_payload()
+
+    @app.put("/api/settings")
+    def put_settings(body: dict):
+        current = deps.settings()
+        deps.save_settings(DeejaySettings(
+            ytdlp_proxy=str(body.get("ytdlp_proxy", current.ytdlp_proxy)),
+            prefer_albums=bool(body.get("prefer_albums", current.prefer_albums)),
+            ban_compilations=bool(body.get("ban_compilations", current.ban_compilations)),
+        ))
+        try:
+            deps.save_beets_text(apply_form(deps.beets_text(), body))
+        except ValueError:
+            return JSONResponse(status_code=400, content={"error": "invalid yaml"})
+        return settings_payload()
+
+    @app.get("/api/settings/beets")
+    def get_beets():
+        return {"text": deps.beets_text()}
+
+    @app.put("/api/settings/beets")
+    def put_beets(body: dict):
+        text = body.get("text") if isinstance(body.get("text"), str) else ""
+        try:
+            deps.save_beets_text(text)
+        except ValueError:
+            return JSONResponse(status_code=400, content={"error": "invalid yaml"})
+        return {"text": text}
+
+    if default_deps and not (beets / "catalog.done").exists():
+        catalog_env = os.environ.copy()
+        catalog_env["BEETSDIR"] = str(beets)
+        catalog_env["MUSIC_DIR"] = str(music)
+
+        def catalog():
+            with lock:
+                job = store.create_job("catalog", [])
+                job["status"] = "importing"
+                store._replace(job)
+                code = 1
+                log = ""
+                try:
+                    completed = _run(beet_catalog_args(music), catalog_env)
+                    code = completed.returncode
+                    log = completed.stderr or ""
+                    if code == 0:
+                        (beets / "catalog.done").write_text("done\n")
+                except Exception as exc:
+                    code = 1
+                    log = str(exc)
+                if code == 0 and (beets / "catalog.done").is_file():
+                    job["status"] = "done"
+                else:
+                    job["status"] = "failed"
+                    job["log"] = log
+                store._replace(job)
+
+        threading.Thread(target=catalog, daemon=True).start()
+
+    dist = _ROOT / "web" / "dist"
+    public = _ROOT / "web" / "public"
+    if dist.is_dir():
+        app.mount("/", StaticFiles(directory=dist, html=True), name="web")
+    elif public.is_dir():
+        app.mount("/", StaticFiles(directory=public), name="web")
     return app
