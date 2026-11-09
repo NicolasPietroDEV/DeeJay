@@ -1,4 +1,5 @@
 import json
+import threading
 from pathlib import Path
 
 from server.jobs import JobStore
@@ -299,3 +300,22 @@ def test_merge_and_upgrade_pause_like_remove(tmp_path: Path):
     store.run_job(job["id"], run_empty, [], "remove", _REMOVE)
     assert store.get(job["id"])["status"] == "done"
     assert _beet_imports(calls)
+
+
+def test_concurrent_create_job_keeps_distinct_ids(tmp_path):
+    store = JobStore(tmp_path / "jobs.json")
+    count = 8
+    barrier = threading.Barrier(count)
+
+    def work():
+        barrier.wait()
+        store.create_job("rel", [])
+
+    threads = [threading.Thread(target=work) for _ in range(count)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    jobs = store.list_jobs()
+    assert len(jobs) == count
+    assert len({job["id"] for job in jobs}) == count

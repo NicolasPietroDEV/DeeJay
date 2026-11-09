@@ -222,3 +222,166 @@ def test_write_download_tags_roundtrip(tmp_path):
     for key, value in tags.items():
         assert saved[key] == [value]
     write_download_tags(folder / "missing.%(ext)s", tags)
+
+
+def _completed(code, out="", err=""):
+    class Result:
+        pass
+    result = Result()
+    result.returncode = code
+    result.stdout = out
+    result.stderr = err
+    return result
+
+
+def test_invalid_config_leaves_both_settings_files(monkeypatch, tmp_path):
+    _env(monkeypatch, tmp_path)
+    monkeypatch.setattr("server.app.shutil.which", lambda name: "/usr/bin/tool")
+    beets = tmp_path / "beets"
+    beets.mkdir()
+    deejay = 'ytdlp_proxy: "old"\nprefer_albums: true\nban_compilations: false\n'
+    (beets / "deejay.yaml").write_text(deejay)
+    (beets / "config.yaml").write_text("a: [\n")
+    from server.settings_store import load_beets_text, load_deejay, save_beets_text, save_deejay
+
+    class Deps:
+        def settings(self):
+            return load_deejay(beets)
+
+        def save_settings(self, settings):
+            save_deejay(beets, settings)
+
+        def beets_text(self):
+            return load_beets_text(beets)
+
+        def save_beets_text(self, text):
+            save_beets_text(beets, text)
+
+    client = TestClient(create_app(Deps()))
+    body = {"ytdlp_proxy": "http://proxy:9", "prefer_albums": False, "duplicate_action": "skip"}
+    for broken in ("a: [\n", "- just\n"):
+        (beets / "config.yaml").write_text(broken)
+        response = client.put("/api/settings", json=body)
+        assert response.status_code == 400
+        assert "editor" in response.json()["detail"]
+        assert (beets / "deejay.yaml").read_text() == deejay
+        assert (beets / "config.yaml").read_text() == broken
+
+
+def test_library_command_lists_items(monkeypatch, tmp_path):
+    _env(monkeypatch, tmp_path)
+    seen = []
+
+    def fake_run(args, **kwargs):
+        seen.append(list(args))
+        return _completed(0, out="Radiohead\tOK Computer\tAirbag\t/music/airbag.flac\n")
+
+    monkeypatch.setattr("server.app.subprocess.run", fake_run)
+    from server.app import Deps
+
+    lines = Deps().library_lines()
+    assert seen[0][:3] == ["beet", "ls", "-f"]
+    assert "-a" not in seen[0]
+    assert seen[0][3] == "$artist\t$album\t$title\t$path"
+    assert lines == ["Radiohead\tOK Computer\tAirbag\t/music/airbag.flac"]
+
+    class Api:
+        def library_lines(self):
+            return lines
+
+    monkeypatch.setattr("server.app.shutil.which", lambda name: "/usr/bin/tool")
+    client = TestClient(create_app(Api()))
+    assert client.get("/api/library").json() == {"items": [{
+        "artist": "Radiohead",
+        "album": "OK Computer",
+        "title": "Airbag",
+        "path": "/music/airbag.flac",
+    }]}
+
+
+def test_default_job_passes_download_tags(monkeypatch, tmp_path):
+    _env(monkeypatch, tmp_path)
+    monkeypatch.setattr("server.app.shutil.which", lambda name: "/usr/bin/tool")
+    monkeypatch.setattr("server.app.subprocess.run", lambda *args, **kwargs: _completed(1, err="no beet"))
+    recorded = {}
+    started = threading.Event()
+
+    def fake_run_job(self, job_id, run_command, existing_paths, duplicate_action, beets_text, write_tags=None, proxy=""):
+        recorded["write_tags"] = write_tags
+        started.set()
+
+    monkeypatch.setattr("server.jobs.JobStore.run_job", fake_run_job)
+    from server.app import write_download_tags
+
+    client = TestClient(create_app())
+    response = client.post("/api/jobs", json={"release_mbid": "rel", "tracks": [
+        {"recording_id": "rec", "title": "A", "url": "https://music.youtube.com/watch?v=a", "selected": True}
+    ]})
+    assert response.status_code == 200
+    assert started.wait(2)
+    assert recorded["write_tags"] is write_download_tags
+
+
+def test_catalog_forces_skip_and_keeps_user_config(monkeypatch, tmp_path):
+    _env(monkeypatch, tmp_path)
+    monkeypatch.setattr("server.app.shutil.which", lambda name: "/usr/bin/tool")
+    beets = tmp_path / "beets"
+    beets.mkdir()
+    user = "directory: /music\nimport:\n  duplicate_action: remove\n"
+    (beets / "config.yaml").write_text(user)
+    captured = {}
+
+    def fake_run(args, **kwargs):
+        captured["args"] = list(args)
+        config = Path(args[args.index("--config") + 1])
+        captured["temp"] = config.read_text()
+        return _completed(0)
+
+    monkeypatch.setattr("server.app.subprocess.run", fake_run)
+    create_app()
+    _wait_catalog(beets)
+    args = captured["args"]
+    assert args[0] == "beet" and "--config" in args
+    assert "-A" in args and "-C" in args and "-W" in args and "-q" in args
+    assert "duplicate_action: skip" in captured["temp"]
+    assert (beets / "config.yaml").read_text() == user
+
+
+def test_beets_editor_rejects_without_replacing_file(monkeypatch, tmp_path):
+    _env(monkeypatch, tmp_path)
+    monkeypatch.setattr("server.app.shutil.which", lambda name: "/usr/bin/tool")
+    beets = tmp_path / "beets"
+    beets.mkdir()
+    original = "import:\n  duplicate_action: skip\n"
+    (beets / "config.yaml").write_text(original)
+    (beets / "deejay.yaml").write_text('ytdlp_proxy: ""\nprefer_albums: true\nban_compilations: false\n')
+    from server.settings_store import load_beets_text, save_beets_text
+
+    class Deps:
+        def __init__(self):
+            self.calls = []
+            self.code = 1
+
+        def beets_text(self):
+            return load_beets_text(beets)
+
+        def save_beets_text(self, text):
+            save_beets_text(beets, text)
+
+        def run_command(self, args):
+            self.calls.append(list(args))
+            self.temp = Path(args[args.index("--config") + 1]).read_text()
+            return self.code
+
+    deps = Deps()
+    client = TestClient(create_app(deps))
+    offered = "import:\n  duplicate_action: remove\n"
+    rejected = client.put("/api/settings/beets", json={"text": offered})
+    assert rejected.status_code == 400
+    assert (beets / "config.yaml").read_text() == original
+    assert deps.calls[0][0] == "beet" and deps.calls[0][-1] == "config" and "--config" in deps.calls[0]
+    assert deps.temp == offered
+    deps.code = 0
+    saved = client.put("/api/settings/beets", json={"text": offered})
+    assert saved.status_code == 200
+    assert (beets / "config.yaml").read_text() == offered

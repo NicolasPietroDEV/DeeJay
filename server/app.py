@@ -2,6 +2,7 @@ import json
 import os
 import shutil
 import subprocess
+import tempfile
 import threading
 from pathlib import Path
 
@@ -12,7 +13,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from server.commands import beet_catalog_args, yt_search_args
+from server.commands import beet_catalog_args, config_with_duplicate_action, yt_search_args
 from server.confidence import confidence
 from server.domain import Candidate, DeejaySettings, Release, Track
 from server.jobs import JobStore
@@ -30,7 +31,8 @@ from server.settings_store import (
 
 _USER_AGENT = "DeeJay/0.1 (homelab music importer)"
 _PROXY_BODY = {"error": "proxy", "detail": "Falha no proxy. Confira o campo em Ajustes."}
-_LIBRARY_FORMAT = "$mb_albumid\t$artist\t$title\t$path"
+_LIBRARY_FORMAT = "$artist\t$album\t$title\t$path"
+_EDITOR_DETAIL = "O config.yaml está inválido. Corrija no editor."
 _TRACK_FORMAT = "mb_trackid:$mb_trackid\t$artist\t$title\t$path"
 _AUDIO_SUFFIXES = {".flac", ".mp3", ".m4a", ".ogg", ".opus", ".wav", ".aac", ".webm"}
 _ROOT = Path(__file__).resolve().parents[1]
@@ -107,6 +109,36 @@ def write_download_tags(path, tags: dict) -> None:
     audio.save()
 
 
+def _temp_yaml(text: str) -> Path:
+    handle = tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False)
+    try:
+        handle.write(text)
+    finally:
+        handle.close()
+    return Path(handle.name)
+
+
+def _checked_beets(text: str, form: dict) -> str:
+    try:
+        parsed = yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        raise ValueError("invalid yaml") from exc
+    if parsed is not None and not isinstance(parsed, dict):
+        raise ValueError("invalid yaml")
+    updated = apply_form(text, form)
+    try:
+        merged = yaml.safe_load(updated)
+    except yaml.YAMLError as exc:
+        raise ValueError("invalid yaml") from exc
+    if not isinstance(merged, dict):
+        raise ValueError("invalid yaml")
+    return updated
+
+
+def _editor_error() -> JSONResponse:
+    return JSONResponse(status_code=400, content={"error": "invalid yaml", "detail": _EDITOR_DETAIL})
+
+
 def _run(args: list[str], env=None) -> subprocess.CompletedProcess:
     return subprocess.run(
         args,
@@ -171,7 +203,7 @@ class Deps:
         return found
 
     def library_lines(self):
-        result = _run(["beet", "ls", "-a", "-f", _LIBRARY_FORMAT])
+        result = _run(["beet", "ls", "-f", _LIBRARY_FORMAT])
         return [line for line in (result.stdout or "").splitlines() if line.strip()]
 
     def track_lines(self):
@@ -180,7 +212,8 @@ class Deps:
         return adapt_track_lines(raw)
 
     def album_ids(self):
-        return {line.split("\t", 1)[0] for line in self.library_lines() if line.split("\t", 1)[0]}
+        result = _run(["beet", "ls", "-a", "-f", "$mb_albumid"])
+        return {line.strip() for line in (result.stdout or "").splitlines() if line.strip()}
 
     def settings(self):
         return load_deejay(self.beets)
@@ -393,8 +426,8 @@ def create_app(deps=None) -> FastAPI:
             if len(parts) < 4:
                 continue
             item = {
-                "album_id": parts[0],
-                "artist": parts[1],
+                "artist": parts[0],
+                "album": parts[1],
                 "title": parts[2],
                 "path": "\t".join(parts[3:]),
             }
@@ -409,16 +442,17 @@ def create_app(deps=None) -> FastAPI:
 
     @app.put("/api/settings")
     def put_settings(body: dict):
+        try:
+            updated = _checked_beets(deps.beets_text(), body)
+        except ValueError:
+            return _editor_error()
         current = deps.settings()
         deps.save_settings(DeejaySettings(
             ytdlp_proxy=str(body.get("ytdlp_proxy", current.ytdlp_proxy)),
             prefer_albums=bool(body.get("prefer_albums", current.prefer_albums)),
             ban_compilations=bool(body.get("ban_compilations", current.ban_compilations)),
         ))
-        try:
-            deps.save_beets_text(apply_form(deps.beets_text(), body))
-        except ValueError:
-            return JSONResponse(status_code=400, content={"error": "invalid yaml"})
+        deps.save_beets_text(updated)
         return settings_payload()
 
     @app.get("/api/settings/beets")
@@ -428,10 +462,17 @@ def create_app(deps=None) -> FastAPI:
     @app.put("/api/settings/beets")
     def put_beets(body: dict):
         text = body.get("text") if isinstance(body.get("text"), str) else ""
+        temp = _temp_yaml(text)
+        try:
+            code = deps.run_command(["beet", "--config", str(temp), "config"])
+        finally:
+            temp.unlink(missing_ok=True)
+        if code != 0:
+            return _editor_error()
         try:
             deps.save_beets_text(text)
         except ValueError:
-            return JSONResponse(status_code=400, content={"error": "invalid yaml"})
+            return _editor_error()
         return {"text": text}
 
     if default_deps and not (beets / "catalog.done").exists():
@@ -447,8 +488,15 @@ def create_app(deps=None) -> FastAPI:
                     store._replace(job)
                 code = 1
                 log = ""
+                temp_config = None
                 try:
-                    completed = _run(beet_catalog_args(music), catalog_env)
+                    # skip: a user duplicate_action of remove, merge, or upgrade must not delete files
+                    rewritten = config_with_duplicate_action((beets / "config.yaml").read_text(), "skip")
+                    temp_config = _temp_yaml(rewritten)
+                    completed = _run(
+                        ["beet", "--config", str(temp_config), *beet_catalog_args(music)[1:]],
+                        catalog_env,
+                    )
                     code = completed.returncode
                     log = completed.stderr or ""
                     if code == 0:
@@ -456,6 +504,9 @@ def create_app(deps=None) -> FastAPI:
                 except Exception as exc:
                     code = 1
                     log = str(exc)
+                finally:
+                    if temp_config is not None:
+                        temp_config.unlink(missing_ok=True)
                 if code == 0 and (beets / "catalog.done").is_file():
                     job["status"] = "done"
                 else:

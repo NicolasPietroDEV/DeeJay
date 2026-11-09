@@ -1,4 +1,5 @@
 import json
+import threading
 from pathlib import Path
 
 from server.commands import beet_import_new_args, config_with_duplicate_action, yt_download_args
@@ -15,6 +16,7 @@ def _write_nothing(path, tags) -> None:
 class JobStore:
     def __init__(self, path: Path):
         self.path = path
+        self._lock = threading.Lock()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         if not self.path.exists():
             self.path.write_text("[]")
@@ -23,7 +25,10 @@ class JobStore:
         return json.loads(self.path.read_text())
 
     def _save(self, jobs: list[dict]) -> None:
-        self.path.write_text(json.dumps(jobs))
+        blob = json.dumps(jobs)
+        temp = self.path.with_name(self.path.name + ".tmp")
+        temp.write_text(blob)
+        temp.replace(self.path)
 
     def list_jobs(self) -> list[dict]:
         return self._all()
@@ -32,25 +37,27 @@ class JobStore:
         return next(job for job in self._all() if job["id"] == job_id)
 
     def _replace(self, job: dict) -> None:
-        jobs = [job if item["id"] == job["id"] else item for item in self._all()]
-        self._save(jobs)
+        with self._lock:
+            jobs = [job if item["id"] == job["id"] else item for item in self._all()]
+            self._save(jobs)
 
     def create_job(self, release_mbid: str, tracks: list[dict]) -> dict:
-        job = {
-            "id": f"job-{len(self._all()) + 1}",
-            "release_mbid": release_mbid,
-            "status": "queued",
-            "tracks": [
-                {**track, "state": "queued" if track.get("selected") and track.get("url") else "skipped"}
-                for track in tracks
-            ],
-            "log": "",
-            "deletion": [],
-        }
-        jobs = self._all()
-        jobs.append(job)
-        self._save(jobs)
-        return job
+        with self._lock:
+            jobs = self._all()
+            job = {
+                "id": f"job-{len(jobs) + 1}",
+                "release_mbid": release_mbid,
+                "status": "queued",
+                "tracks": [
+                    {**track, "state": "queued" if track.get("selected") and track.get("url") else "skipped"}
+                    for track in tracks
+                ],
+                "log": "",
+                "deletion": [],
+            }
+            jobs.append(job)
+            self._save(jobs)
+            return job
 
     def warnings(self, catalog_done: bool) -> list[str]:
         notes = []
@@ -111,11 +118,12 @@ class JobStore:
         self._import(job, run_command, beets_text, "skip", job["had_failure"])
 
     def mark_interrupted(self) -> None:
-        jobs = self._all()
-        for job in jobs:
-            if job["status"] in ACTIVE:
-                job["status"] = "interrupted"
-        self._save(jobs)
+        with self._lock:
+            jobs = self._all()
+            for job in jobs:
+                if job["status"] in ACTIVE:
+                    job["status"] = "interrupted"
+            self._save(jobs)
 
     def _import(self, job, run_command, beets_text, action, had_failure) -> None:
         folder = self.path.parent / "inbox" / job["id"]
