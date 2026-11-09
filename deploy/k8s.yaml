@@ -1,0 +1,72 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: deejay
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: deejay
+  template:
+    metadata:
+      labels:
+        app: deejay
+    spec:
+      securityContext:
+        fsGroup: 1000
+      containers:
+        - name: deejay
+          image: deejay:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 4410
+          env:
+            - name: MUSIC_DIR
+              value: /music
+            - name: BEETSDIR
+              value: /data/beets
+            - name: INBOX_DIR
+              value: /data/inbox
+          readinessProbe:
+            httpGet:
+              path: /api/health
+              port: 4410
+          livenessProbe:
+            httpGet:
+              path: /api/health
+              port: 4410
+          volumeMounts:
+            - name: music
+              mountPath: /music
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: music
+          persistentVolumeClaim:
+            claimName: deejay-music
+        - name: data
+          persistentVolumeClaim:
+            claimName: deejay-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: deejay
+spec:
+  selector:
+    app: deejay
+  ports:
+    - port: 4410
+      targetPort: 4410
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: deejay-data
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 1Gi

@@ -1,0 +1,12 @@
+services:
+  deejay:
+    build: .
+    ports:
+      - "4410:4410"
+    environment:
+      MUSIC_DIR: /music
+      BEETSDIR: /data/beets
+      INBOX_DIR: /data/inbox
+    volumes:
+      - ./music:/music
+      - ./data:/data
