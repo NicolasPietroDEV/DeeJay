@@ -385,3 +385,75 @@ def test_beets_editor_rejects_without_replacing_file(monkeypatch, tmp_path):
     saved = client.put("/api/settings/beets", json={"text": offered})
     assert saved.status_code == 200
     assert (beets / "config.yaml").read_text() == offered
+
+
+def test_get_settings_rejects_unreadable_config(monkeypatch, tmp_path):
+    _env(monkeypatch, tmp_path)
+    monkeypatch.setattr("server.app.shutil.which", lambda name: "/usr/bin/tool")
+    beets = tmp_path / "beets"
+    beets.mkdir()
+    deejay = 'ytdlp_proxy: "old"\nprefer_albums: true\nban_compilations: false\n'
+    broken = "paths: [\n"
+    (beets / "deejay.yaml").write_text(deejay)
+    (beets / "config.yaml").write_text(broken)
+    from server.settings_store import load_beets_text, load_deejay, save_beets_text, save_deejay
+
+    class Deps:
+        def settings(self):
+            return load_deejay(beets)
+
+        def save_settings(self, settings):
+            save_deejay(beets, settings)
+
+        def beets_text(self):
+            return load_beets_text(beets)
+
+        def save_beets_text(self, text):
+            save_beets_text(beets, text)
+
+    client = TestClient(create_app(Deps()))
+    response = client.get("/api/settings")
+    assert response.status_code == 400
+    assert "editor" in response.json()["detail"]
+    assert (beets / "deejay.yaml").read_text() == deejay
+    assert (beets / "config.yaml").read_text() == broken
+
+
+def test_unreadable_config_fails_job_without_commands(monkeypatch, tmp_path):
+    _env(monkeypatch, tmp_path)
+    monkeypatch.setattr("server.app.shutil.which", lambda name: "/usr/bin/tool")
+    calls = []
+
+    class Deps:
+        def beets_text(self):
+            return "paths: [\n"
+
+        def run_command(self, args):
+            calls.append(list(args))
+            return 0
+
+        def settings(self):
+            return DeejaySettings("", True, True)
+
+        def library_lines(self):
+            return []
+
+        def catalog_done(self):
+            return True
+
+    client = TestClient(create_app(Deps()))
+    created = client.post("/api/jobs", json={"release_mbid": "rel", "tracks": [
+        {"recording_id": "rec", "title": "A", "url": "https://music.youtube.com/watch?v=a", "selected": True}
+    ]})
+    assert created.status_code == 200
+    job_id = created.json()["id"]
+    deadline = time.time() + 2
+    job = {}
+    while time.time() < deadline:
+        job = client.get(f"/api/jobs/{job_id}").json()
+        if job.get("status") == "failed":
+            break
+        time.sleep(0.02)
+    assert job.get("status") == "failed"
+    assert "config" in job.get("log", "").lower()
+    assert calls == []

@@ -33,6 +33,7 @@ _USER_AGENT = "DeeJay/0.1 (homelab music importer)"
 _PROXY_BODY = {"error": "proxy", "detail": "Falha no proxy. Confira o campo em Ajustes."}
 _LIBRARY_FORMAT = "$artist\t$album\t$title\t$path"
 _EDITOR_DETAIL = "O config.yaml está inválido. Corrija no editor."
+_CONFIG_LOG = "O config.yaml não pôde ser lido."
 _TRACK_FORMAT = "mb_trackid:$mb_trackid\t$artist\t$title\t$path"
 _AUDIO_SUFFIXES = {".flac", ".mp3", ".m4a", ".ogg", ".opus", ".wav", ".aac", ".webm"}
 _ROOT = Path(__file__).resolve().parents[1]
@@ -118,20 +119,22 @@ def _temp_yaml(text: str) -> Path:
     return Path(handle.name)
 
 
-def _checked_beets(text: str, form: dict) -> str:
+def _beets_document(text: str) -> dict:
     try:
         parsed = yaml.safe_load(text)
     except yaml.YAMLError as exc:
         raise ValueError("invalid yaml") from exc
-    if parsed is not None and not isinstance(parsed, dict):
+    if parsed is None:
+        return {}
+    if not isinstance(parsed, dict):
         raise ValueError("invalid yaml")
+    return parsed
+
+
+def _checked_beets(text: str, form: dict) -> str:
+    _beets_document(text)
     updated = apply_form(text, form)
-    try:
-        merged = yaml.safe_load(updated)
-    except yaml.YAMLError as exc:
-        raise ValueError("invalid yaml") from exc
-    if not isinstance(merged, dict):
-        raise ValueError("invalid yaml")
+    _beets_document(updated)
     return updated
 
 
@@ -264,7 +267,7 @@ def create_app(deps=None) -> FastAPI:
 
     def settings_payload() -> dict:
         saved = deps.settings()
-        data = yaml.safe_load(deps.beets_text()) or {}
+        data = _beets_document(deps.beets_text())
         paths = data.get("paths") or {}
         imported = data.get("import") or {}
         match = data.get("match") or {}
@@ -306,7 +309,7 @@ def create_app(deps=None) -> FastAPI:
         return found
 
     def duplicate_action() -> str:
-        data = yaml.safe_load(deps.beets_text()) or {}
+        data = _beets_document(deps.beets_text())
         return str((data.get("import") or {}).get("duplicate_action") or "skip")
 
     def start_job(job_id: str, tracks: list[dict]) -> None:
@@ -314,12 +317,21 @@ def create_app(deps=None) -> FastAPI:
 
         def run():
             with lock:
+                try:
+                    action = duplicate_action()
+                    text = deps.beets_text()
+                except ValueError:
+                    failed = store.get(job_id)
+                    failed["status"] = "failed"
+                    failed["log"] = _CONFIG_LOG
+                    store._replace(failed)
+                    return
                 store.run_job(
                     job_id,
                     deps.run_command,
                     existing_paths(tracks),
-                    duplicate_action(),
-                    deps.beets_text(),
+                    action,
+                    text,
                     write_tags=writer,
                     proxy=deps.settings().ytdlp_proxy,
                 )
@@ -438,7 +450,10 @@ def create_app(deps=None) -> FastAPI:
 
     @app.get("/api/settings")
     def get_settings():
-        return settings_payload()
+        try:
+            return settings_payload()
+        except ValueError:
+            return _editor_error()
 
     @app.put("/api/settings")
     def put_settings(body: dict):
