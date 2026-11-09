@@ -1,0 +1,131 @@
+import json
+from pathlib import Path
+
+from server.commands import beet_import_new_args, config_with_duplicate_action, yt_download_args
+
+DESTRUCTIVE = {"remove", "merge", "upgrade"}
+ACTIVE = {"queued", "downloading", "aguardando_confirmacao", "importing"}
+_TAG_KEYS = ("artist", "album", "albumartist", "title", "tracknumber", "date")
+
+
+def _write_nothing(path, tags) -> None:
+    return None
+
+
+class JobStore:
+    def __init__(self, path: Path):
+        self.path = path
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        if not self.path.exists():
+            self.path.write_text("[]")
+
+    def _all(self) -> list[dict]:
+        return json.loads(self.path.read_text())
+
+    def _save(self, jobs: list[dict]) -> None:
+        self.path.write_text(json.dumps(jobs))
+
+    def list_jobs(self) -> list[dict]:
+        return self._all()
+
+    def get(self, job_id: str) -> dict:
+        return next(job for job in self._all() if job["id"] == job_id)
+
+    def _replace(self, job: dict) -> None:
+        jobs = [job if item["id"] == job["id"] else item for item in self._all()]
+        self._save(jobs)
+
+    def create_job(self, release_mbid: str, tracks: list[dict]) -> dict:
+        job = {
+            "id": f"job-{len(self._all()) + 1}",
+            "release_mbid": release_mbid,
+            "status": "queued",
+            "tracks": [
+                {**track, "state": "queued" if track.get("selected") and track.get("url") else "skipped"}
+                for track in tracks
+            ],
+            "log": "",
+            "deletion": [],
+        }
+        jobs = self._all()
+        jobs.append(job)
+        self._save(jobs)
+        return job
+
+    def warnings(self, catalog_done: bool) -> list[str]:
+        notes = []
+        if any(job["status"] in ACTIVE for job in self._all()):
+            notes.append("Já existe um processo em andamento. Este também vai rodar.")
+        if not catalog_done:
+            notes.append("A leitura da coletânea ainda não terminou. A checagem de duplicata pode estar incompleta.")
+        return notes
+
+    def run_job(
+        self, job_id, run_command, existing_paths, duplicate_action, beets_text, write_tags=None, proxy: str = ""
+    ) -> None:
+        tag = write_tags or _write_nothing
+        job = self.get(job_id)
+        job["status"] = "downloading"
+        self._replace(job)
+        folder = self.path.parent / "inbox" / job_id
+        folder.mkdir(parents=True, exist_ok=True)
+        failed = False
+        succeeded = False
+        for track in job["tracks"]:
+            if track["state"] == "skipped":
+                continue
+            output = folder / f"{track['recording_id']}.%(ext)s"
+            code = run_command(yt_download_args(track["url"], output, proxy))
+            track["state"] = "failed" if code else "downloaded"
+            failed = failed or code != 0
+            succeeded = succeeded or code == 0
+            if code == 0:
+                tags = {key: track[key] for key in _TAG_KEYS if key in track}
+                tags["musicbrainz_albumid"] = job["release_mbid"]
+                tags["musicbrainz_trackid"] = track["recording_id"]
+                tag(output, tags)
+        if not succeeded:
+            job["status"] = "failed"
+            self._replace(job)
+            return
+        if duplicate_action in DESTRUCTIVE and existing_paths:
+            job["status"] = "aguardando_confirmacao"
+            job["deletion"] = existing_paths
+            job["pending_action"] = duplicate_action
+            job["beets_text"] = beets_text
+            self._replace(job)
+            return
+        self._import(job, run_command, beets_text, duplicate_action, failed)
+
+    def confirm_delete(self, job_id, run_command, beets_text) -> None:
+        job = self.get(job_id)
+        self._import(job, run_command, beets_text, job["pending_action"], False)
+
+    def skip_duplicates(self, job_id, run_command, beets_text) -> None:
+        job = self.get(job_id)
+        self._import(job, run_command, beets_text, "skip", False)
+
+    def retry_import(self, job_id, run_command, beets_text) -> None:
+        job = self.get(job_id)
+        self._import(job, run_command, beets_text, "skip", False)
+
+    def mark_interrupted(self) -> None:
+        jobs = self._all()
+        for job in jobs:
+            if job["status"] in ACTIVE:
+                job["status"] = "interrupted"
+        self._save(jobs)
+
+    def _import(self, job, run_command, beets_text, action, had_failure) -> None:
+        folder = self.path.parent / "inbox" / job["id"]
+        config = folder / "import-config.yaml"
+        config.write_text(config_with_duplicate_action(beets_text, action))
+        job["status"] = "importing"
+        self._replace(job)
+        code = run_command(["beet", "--config", str(config), *beet_import_new_args(folder)[1:]])
+        if code != 0:
+            job["status"] = "failed"
+            job["log"] = "beet import failed"
+        else:
+            job["status"] = "done_with_failures" if had_failure else "done"
+        self._replace(job)
