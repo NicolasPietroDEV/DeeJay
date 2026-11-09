@@ -1,6 +1,17 @@
+import json
 from pathlib import Path
 
 from server.jobs import JobStore
+
+_SKIP = "import:\n  duplicate_action: skip\n"
+_REMOVE = "import:\n  duplicate_action: remove\n"
+
+
+def _track(recording_id, url="https://music.youtube.com/watch?v=a", selected=True):
+    track = {"recording_id": recording_id, "title": recording_id, "selected": selected}
+    if url is not None:
+        track["url"] = url
+    return track
 
 
 def _beet_imports(calls):
@@ -93,3 +104,198 @@ def test_successful_download_writes_tags(tmp_path: Path):
         "musicbrainz_albumid": "rel-mbid",
         "musicbrainz_trackid": "rec-1",
     }
+
+
+def test_every_failed_download_skips_import(tmp_path: Path):
+    store = JobStore(tmp_path / "jobs.json")
+    job = store.create_job("rel", [_track("a", "https://music.youtube.com/watch?v=a")])
+    calls = []
+
+    def run_command(args):
+        calls.append(args)
+        return 1
+
+    store.run_job(job["id"], run_command, [], "skip", _SKIP)
+    assert store.get(job["id"])["status"] == "failed"
+    assert not _beet_imports(calls)
+
+
+def test_failed_beet_import_marks_job_failed(tmp_path: Path):
+    store = JobStore(tmp_path / "jobs.json")
+    job = store.create_job("rel", [_track("a")])
+
+    def run_command(args):
+        return 1 if args[0] == "beet" else 0
+
+    store.run_job(job["id"], run_command, [], "skip", _SKIP)
+    saved = store.get(job["id"])
+    assert saved["status"] == "failed"
+    assert saved["log"] == "beet import failed"
+
+
+def test_confirm_delete_imports_with_pending_remove(tmp_path: Path):
+    store = JobStore(tmp_path / "jobs.json")
+    job = store.create_job("rel", [_track("a")])
+    calls = []
+
+    def run_command(args):
+        calls.append(args)
+        return 0
+
+    store.run_job(job["id"], run_command, ["/music/old.m4a"], "remove", _REMOVE)
+    assert store.get(job["id"])["status"] == "aguardando_confirmacao"
+    store.confirm_delete(job["id"], run_command, _REMOVE)
+    assert store.get(job["id"])["status"] == "done"
+    command = _beet_imports(calls)[-1]
+    config_path = command[command.index("--config") + 1]
+    assert command[:4] == ["beet", "--config", config_path, "import"]
+    assert command[4:7] == ["-A", "-q", "-m"]
+    assert not any(args[0] == "beet" and "remove" in args for args in calls)
+    assert "duplicate_action: remove" in Path(config_path).read_text()
+
+
+def test_confirm_after_failed_download_is_done_with_failures(tmp_path: Path):
+    store = JobStore(tmp_path / "jobs.json")
+    job = store.create_job("rel", [
+        _track("a", "https://music.youtube.com/watch?v=a"),
+        _track("b", "https://music.youtube.com/watch?v=b"),
+    ])
+    calls = []
+
+    def run_command(args):
+        calls.append(args)
+        if args[0] == "yt-dlp" and args[-1].endswith("v=b"):
+            return 1
+        return 0
+
+    store.run_job(job["id"], run_command, ["/music/old.m4a"], "remove", _REMOVE)
+    assert store.get(job["id"])["status"] == "aguardando_confirmacao"
+    assert not _beet_imports(calls)
+    store.confirm_delete(job["id"], run_command, _REMOVE)
+    saved = store.get(job["id"])
+    assert saved["status"] == "done_with_failures"
+    assert {track["recording_id"]: track["state"] for track in saved["tracks"]} == {
+        "a": "downloaded",
+        "b": "failed",
+    }
+
+
+def test_skip_and_retry_keep_a_failed_download(tmp_path: Path):
+    def partial(args):
+        if args[0] == "yt-dlp" and args[-1].endswith("v=b"):
+            return 1
+        return 0
+
+    paused = JobStore(tmp_path / "paused.json")
+    job = paused.create_job("rel", [
+        _track("a", "https://music.youtube.com/watch?v=a"),
+        _track("b", "https://music.youtube.com/watch?v=b"),
+    ])
+    paused.run_job(job["id"], partial, ["/music/old.m4a"], "remove", _REMOVE)
+    paused.skip_duplicates(job["id"], partial, _REMOVE)
+    assert paused.get(job["id"])["status"] == "done_with_failures"
+
+    imported = JobStore(tmp_path / "imported.json")
+    job = imported.create_job("rel", [
+        _track("a", "https://music.youtube.com/watch?v=a"),
+        _track("b", "https://music.youtube.com/watch?v=b"),
+    ])
+    imported.run_job(job["id"], partial, [], "skip", _SKIP)
+    imported.retry_import(job["id"], partial, _SKIP)
+    assert imported.get(job["id"])["status"] == "done_with_failures"
+
+
+def test_failed_download_does_not_write_tags(tmp_path: Path):
+    store = JobStore(tmp_path / "jobs.json")
+    job = store.create_job("rel", [
+        _track("a", "https://music.youtube.com/watch?v=a"),
+        _track("b", "https://music.youtube.com/watch?v=b"),
+    ])
+    seen = []
+
+    def run_command(args):
+        if args[0] == "yt-dlp" and args[-1].endswith("v=b"):
+            return 1
+        return 0
+
+    store.run_job(job["id"], run_command, [], "skip", _SKIP, lambda path, tags: seen.append(path))
+    assert [path.name for path in seen] == ["a.%(ext)s"]
+
+
+def test_skipped_tracks_are_not_downloaded(tmp_path: Path):
+    store = JobStore(tmp_path / "jobs.json")
+    job = store.create_job("rel", [
+        _track("a", "https://music.youtube.com/watch?v=a", selected=False),
+        _track("b", url=None),
+        _track("c", "https://music.youtube.com/watch?v=c"),
+    ])
+    calls = []
+
+    def run_command(args):
+        calls.append(args)
+        return 0
+
+    store.run_job(job["id"], run_command, [], "skip", _SKIP)
+    saved = store.get(job["id"])
+    assert [track["state"] for track in saved["tracks"]] == ["skipped", "skipped", "downloaded"]
+    downloads = [args for args in calls if args[0] == "yt-dlp"]
+    assert len(downloads) == 1
+    assert downloads[0][-1].endswith("v=c")
+
+
+def test_warnings_for_active_job_and_incomplete_catalog(tmp_path: Path):
+    store = JobStore(tmp_path / "jobs.json")
+    assert store.warnings(False) == [
+        "A leitura da coletânea ainda não terminou. A checagem de duplicata pode estar incompleta."
+    ]
+    store.create_job("rel", [])
+    assert store.warnings(True) == [
+        "Já existe um processo em andamento. Este também vai rodar."
+    ]
+
+
+def test_mark_interrupted_stops_only_active_jobs(tmp_path: Path):
+    path = tmp_path / "jobs.json"
+    store = JobStore(path)
+    statuses = ["queued", "downloading", "aguardando_confirmacao", "importing", "done"]
+    for _ in statuses:
+        store.create_job("rel", [])
+    jobs = json.loads(path.read_text())
+    for job, status in zip(jobs, statuses):
+        job["status"] = status
+    path.write_text(json.dumps(jobs))
+    store.mark_interrupted()
+    assert [job["status"] for job in json.loads(path.read_text())] == [
+        "interrupted",
+        "interrupted",
+        "interrupted",
+        "interrupted",
+        "done",
+    ]
+
+
+def test_merge_and_upgrade_pause_like_remove(tmp_path: Path):
+    for action in ("merge", "upgrade"):
+        store = JobStore(tmp_path / f"{action}.json")
+        job = store.create_job("rel", [_track("a")])
+        calls = []
+
+        def run_command(args, calls=calls):
+            calls.append(args)
+            return 0
+
+        store.run_job(job["id"], run_command, ["/music/old.m4a"], action, _REMOVE)
+        assert store.get(job["id"])["status"] == "aguardando_confirmacao"
+        assert not _beet_imports(calls)
+
+    store = JobStore(tmp_path / "empty.json")
+    job = store.create_job("rel", [_track("a")])
+    calls = []
+
+    def run_empty(args):
+        calls.append(args)
+        return 0
+
+    store.run_job(job["id"], run_empty, [], "remove", _REMOVE)
+    assert store.get(job["id"])["status"] == "done"
+    assert _beet_imports(calls)

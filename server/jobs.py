@@ -84,6 +84,7 @@ class JobStore:
                 tags["musicbrainz_albumid"] = job["release_mbid"]
                 tags["musicbrainz_trackid"] = track["recording_id"]
                 tag(output, tags)
+        job["had_failure"] = failed
         if not succeeded:
             job["status"] = "failed"
             self._replace(job)
@@ -95,19 +96,19 @@ class JobStore:
             job["beets_text"] = beets_text
             self._replace(job)
             return
-        self._import(job, run_command, beets_text, duplicate_action, failed)
+        self._import(job, run_command, beets_text, duplicate_action, job["had_failure"])
 
     def confirm_delete(self, job_id, run_command, beets_text) -> None:
         job = self.get(job_id)
-        self._import(job, run_command, beets_text, job["pending_action"], False)
+        self._import(job, run_command, beets_text, job["pending_action"], job["had_failure"])
 
     def skip_duplicates(self, job_id, run_command, beets_text) -> None:
         job = self.get(job_id)
-        self._import(job, run_command, beets_text, "skip", False)
+        self._import(job, run_command, beets_text, "skip", job["had_failure"])
 
     def retry_import(self, job_id, run_command, beets_text) -> None:
         job = self.get(job_id)
-        self._import(job, run_command, beets_text, "skip", False)
+        self._import(job, run_command, beets_text, "skip", job["had_failure"])
 
     def mark_interrupted(self) -> None:
         jobs = self._all()
