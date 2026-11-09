@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter, Route, Routes, useNavigate } from "react-router-dom";
 import { ReviewPage } from "./ReviewPage";
 
@@ -63,6 +63,7 @@ test("shows the release track when candidate search fails", async () => {
   expect(await screen.findByText("Airbag")).toBeInTheDocument();
   expect(await screen.findByText(PROXY)).toBeInTheDocument();
   expect(screen.queryByText("Não encontrada")).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Confirmar" })).toBeEnabled();
 });
 
 test("an empty candidate list is Não encontrada", async () => {
@@ -152,7 +153,8 @@ test("a late confirm does not show warnings on the next release", async () => {
     return Promise.resolve(json(album("Old Title", "old")));
   }));
   renderReview("old");
-  fireEvent.click(await screen.findByRole("button", { name: "Confirmar" }));
+  await waitFor(() => expect(screen.getByRole("button", { name: "Confirmar" })).toBeEnabled());
+  fireEvent.click(screen.getByRole("button", { name: "Confirmar" }));
   fireEvent.click(screen.getByRole("button", { name: "abrir novo" }));
   expect(await screen.findByText("New Title")).toBeInTheDocument();
   await act(async () => {
@@ -160,4 +162,56 @@ test("a late confirm does not show warnings on the next release", async () => {
   });
   expect(screen.queryByText("aviso tardio")).not.toBeInTheDocument();
   expect(screen.getByText("New Title")).toBeInTheDocument();
+});
+
+test("Confirmar stays disabled until the candidate request settles", async () => {
+  let releaseCandidates: ((value: Response) => void) | undefined;
+  vi.stubGlobal("fetch", vi.fn((url: string, init?: RequestInit) => {
+    if (String(url).endsWith("/candidates") && init?.method === "POST") {
+      return new Promise<Response>((resolve) => { releaseCandidates = resolve; });
+    }
+    return Promise.resolve(json(album("Airbag", "r1")));
+  }));
+  renderReview("mb1");
+  expect(await screen.findByRole("button", { name: "Confirmar" })).toBeDisabled();
+  await act(async () => {
+    releaseCandidates?.(json({ tracks: [{ recording_id: "r1", candidates: [] }] }));
+  });
+  expect(screen.getByRole("button", { name: "Confirmar" })).toBeEnabled();
+});
+
+test("a manual alternative chosen before candidates arrive is the submitted URL", async () => {
+  let releaseCandidates: ((value: Response) => void) | undefined;
+  const calls: { url: string; body?: string }[] = [];
+  vi.stubGlobal("fetch", vi.fn((url: string, init?: RequestInit) => {
+    const path = String(url);
+    calls.push({ url: path, body: init?.body ? String(init.body) : undefined });
+    if (path.includes("/api/candidates/search")) {
+      return Promise.resolve(json({ candidates: [
+        candidate("https://music.youtube.com/watch?v=studio", "Estúdio", 90),
+        candidate("https://music.youtube.com/watch?v=live", "Ao vivo", 40),
+      ] }));
+    }
+    if (path.endsWith("/candidates") && init?.method === "POST") {
+      return new Promise<Response>((resolve) => { releaseCandidates = resolve; });
+    }
+    if (path === "/api/jobs") return Promise.resolve(json({ id: "job-2", warnings: [] }));
+    return Promise.resolve(json(album("Airbag", "r1")));
+  }));
+  renderReview("mb1");
+  fireEvent.change(await screen.findByLabelText("Busca para Airbag"), { target: { value: "ao vivo" } });
+  fireEvent.click(screen.getByRole("button", { name: "Buscar" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Ao vivo" }));
+  await act(async () => {
+    releaseCandidates?.(json({ tracks: [{ recording_id: "r1", candidates: [
+      candidate("https://music.youtube.com/watch?v=initial", "Inicial", 99),
+    ] }] }));
+  });
+  expect(screen.getByText("Ao vivo")).toBeInTheDocument();
+  expect(screen.queryByText("Inicial")).not.toBeInTheDocument();
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: "Confirmar" }));
+  });
+  const job = calls.find((call) => call.url === "/api/jobs");
+  expect(JSON.parse(job?.body || "{}").tracks[0].url).toBe("https://music.youtube.com/watch?v=live");
 });

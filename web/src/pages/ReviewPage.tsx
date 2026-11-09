@@ -13,6 +13,7 @@ type Row = {
   candidates: api.Candidate[];
   chosen: number;
   settled: boolean;
+  edited: boolean;
   selected: boolean;
   query: string;
   detail: string;
@@ -22,6 +23,7 @@ export function ReviewPage() {
   const { mbid = "" } = useParams();
   const [rows, setRows] = useState<Row[]>([]);
   const [ready, setReady] = useState(false);
+  const [candidatesSettled, setCandidatesSettled] = useState(false);
   const [warnings, setWarnings] = useState<string[]>([]);
   const [error, setError] = useState("");
   const [submitting, setSubmitting] = useState(false);
@@ -33,6 +35,7 @@ export function ReviewPage() {
     if (!mbid) return;
     let live = true;
     setReady(false);
+    setCandidatesSettled(false);
     setRows([]);
     setWarnings([]);
     setError("");
@@ -51,6 +54,7 @@ export function ReviewPage() {
           candidates: [],
           chosen: 0,
           settled: false,
+          edited: false,
           selected: !track.already_in_library,
           query: "",
           detail: "",
@@ -59,15 +63,17 @@ export function ReviewPage() {
         const found = await api.candidates(mbid);
         if (!live) return;
         const byId = new Map(found.tracks.map((item) => [item.recording_id, item.candidates]));
-        setRows((current) => current.map((row) => ({
+        setRows((current) => current.map((row) => row.edited ? row : {
           ...row,
           candidates: byId.get(row.recording_id) ?? [],
           chosen: 0,
           settled: true,
-        })));
+        }));
+        setCandidatesSettled(true);
       })
       .catch((err: unknown) => {
         if (!live) return;
+        setCandidatesSettled(true);
         setError(err instanceof Error ? err.message : "Falha na API.");
       });
     return () => {
@@ -89,7 +95,14 @@ export function ReviewPage() {
         duration: row.duration,
       });
       if (openMbid.current !== requested) return;
-      patch(index, (item) => ({ ...item, candidates: found.candidates, chosen: 0, detail: "", settled: true }));
+      patch(index, (item) => ({
+        ...item,
+        candidates: found.candidates,
+        chosen: 0,
+        detail: "",
+        settled: true,
+        edited: true,
+      }));
     } catch (err: unknown) {
       if (openMbid.current !== requested) return;
       const message = err instanceof Error ? err.message : "Falha na API.";
@@ -151,7 +164,7 @@ export function ReviewPage() {
               onAlternative={(title) => patch(index, (item) => {
                 const chosenIndex = item.candidates.findIndex((candidate, i) =>
                   i !== item.chosen && candidate.title === title);
-                return chosenIndex < 0 ? item : { ...item, chosen: chosenIndex };
+                return chosenIndex < 0 ? item : { ...item, chosen: chosenIndex, edited: true };
               })}
             />
             {chosen && <p>{chosen.title}</p>}
@@ -168,7 +181,7 @@ export function ReviewPage() {
         );
       })}
       {ready && (
-        <button type="button" disabled={submitting} onClick={() => void confirm()}>Confirmar</button>
+        <button type="button" disabled={!candidatesSettled || submitting} onClick={() => void confirm()}>Confirmar</button>
       )}
       {warnings.map((warning, index) => <p key={index}>{warning}</p>)}
     </>
