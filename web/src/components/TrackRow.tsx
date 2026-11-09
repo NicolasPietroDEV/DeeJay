@@ -5,6 +5,7 @@ export type TrackRowData = {
   found: boolean;
   alternatives: string[];
   inLibrary: boolean;
+  settled?: boolean;
 };
 
 export function TrackRow({
@@ -28,7 +29,7 @@ export function TrackRow({
       />
       <span>{track.position}</span>
       <span>{track.title}</span>
-      {track.found ? <span>{track.confidence}%</span> : <span>Não encontrada</span>}
+      {track.found ? <span>{track.confidence}%</span> : track.settled !== false && <span>Não encontrada</span>}
       {track.alternatives.map((title, index) => (
         <button key={`${title}-${index}`} type="button" onClick={() => onAlternative?.(title)}>
           {title}

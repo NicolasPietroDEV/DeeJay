@@ -17,3 +17,16 @@ test("shows confidence, a missing track, and the library flag", () => {
   }} />);
   expect(screen.getByText("Não encontrada")).toBeInTheDocument();
 });
+
+test("shows the alternative and leaves the library checkbox unchecked", () => {
+  render(<TrackRow track={{
+    position: 2,
+    title: "Paranoid Android",
+    confidence: 91,
+    found: true,
+    alternatives: ["ao vivo"],
+    inLibrary: true,
+  }} />);
+  expect(screen.getByText("ao vivo")).toBeInTheDocument();
+  expect(screen.getByRole("checkbox")).not.toBeChecked();
+});

@@ -12,6 +12,7 @@ type Row = {
   inLibrary: boolean;
   candidates: api.Candidate[];
   chosen: number;
+  settled: boolean;
   selected: boolean;
   query: string;
   detail: string;
@@ -25,6 +26,8 @@ export function ReviewPage() {
   const [error, setError] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const busy = useRef(false);
+  const openMbid = useRef(mbid);
+  openMbid.current = mbid;
 
   useEffect(() => {
     if (!mbid) return;
@@ -35,10 +38,9 @@ export function ReviewPage() {
     setError("");
     busy.current = false;
     setSubmitting(false);
-    Promise.all([api.release(mbid), api.candidates(mbid)])
-      .then(([album, found]) => {
+    api.release(mbid)
+      .then(async (album) => {
         if (!live) return;
-        const byId = new Map(found.tracks.map((item) => [item.recording_id, item.candidates]));
         setRows(album.tracks.map((track) => ({
           recording_id: track.recording_id,
           position: track.position,
@@ -46,16 +48,27 @@ export function ReviewPage() {
           artist: track.artist,
           duration: track.length_seconds,
           inLibrary: Boolean(track.already_in_library),
-          candidates: byId.get(track.recording_id) ?? [],
+          candidates: [],
           chosen: 0,
+          settled: false,
           selected: !track.already_in_library,
           query: "",
           detail: "",
         })));
         setReady(true);
+        const found = await api.candidates(mbid);
+        if (!live) return;
+        const byId = new Map(found.tracks.map((item) => [item.recording_id, item.candidates]));
+        setRows((current) => current.map((row) => ({
+          ...row,
+          candidates: byId.get(row.recording_id) ?? [],
+          chosen: 0,
+          settled: true,
+        })));
       })
       .catch((err: unknown) => {
-        if (live) setError(err instanceof Error ? err.message : "Falha na API.");
+        if (!live) return;
+        setError(err instanceof Error ? err.message : "Falha na API.");
       });
     return () => {
       live = false;
@@ -67,6 +80,7 @@ export function ReviewPage() {
   }
 
   async function lookup(index: number, query: string, row: Row) {
+    const requested = mbid;
     try {
       const found = await api.searchCandidate({
         query,
@@ -74,8 +88,10 @@ export function ReviewPage() {
         title: row.title,
         duration: row.duration,
       });
-      patch(index, (item) => ({ ...item, candidates: found.candidates, chosen: 0, detail: "" }));
+      if (openMbid.current !== requested) return;
+      patch(index, (item) => ({ ...item, candidates: found.candidates, chosen: 0, detail: "", settled: true }));
     } catch (err: unknown) {
+      if (openMbid.current !== requested) return;
       const message = err instanceof Error ? err.message : "Falha na API.";
       patch(index, (item) => ({ ...item, detail: message }));
     }
@@ -89,26 +105,27 @@ export function ReviewPage() {
 
   async function confirm() {
     if (busy.current) return;
+    const requested = mbid;
+    const tracks = rows.map((row) => ({
+      recording_id: row.recording_id,
+      title: row.title,
+      artist: row.artist,
+      url: row.candidates[row.chosen]?.url ?? "",
+      selected: row.selected,
+    }));
     busy.current = true;
     setSubmitting(true);
     try {
-      const result = await api.createJob({
-        release_mbid: mbid,
-        tracks: rows.map((row) => ({
-          recording_id: row.recording_id,
-          title: row.title,
-          artist: row.artist,
-          url: row.candidates[row.chosen]?.url ?? "",
-          selected: row.selected,
-        })),
-      });
+      const result = await api.createJob({ release_mbid: requested, tracks });
+      if (openMbid.current !== requested) return;
       setWarnings(result.warnings);
       setError("");
     } catch (err: unknown) {
+      if (openMbid.current !== requested) return;
       setError(err instanceof Error ? err.message : "Falha na API.");
     } finally {
       busy.current = false;
-      setSubmitting(false);
+      if (openMbid.current === requested) setSubmitting(false);
     }
   }
 
@@ -124,7 +141,8 @@ export function ReviewPage() {
                 position: row.position,
                 title: row.title,
                 confidence: chosen ? chosen.confidence : null,
-                found: row.candidates.length > 0,
+                found: row.settled && row.candidates.length > 0,
+                settled: row.settled,
                 alternatives: row.candidates.filter((_, i) => i !== row.chosen).map((item) => item.title),
                 inLibrary: row.inLibrary,
               }}
