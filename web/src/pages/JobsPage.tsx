@@ -20,6 +20,13 @@ const STATUS_LABEL: Record<string, string> = {
   interrupted: "Interrompido",
 };
 
+const TRACK_STATE: Record<string, string> = {
+  queued: "Na fila",
+  skipped: "Ignorada",
+  failed: "Falha",
+  downloaded: "Baixada",
+};
+
 function JobsList({
   jobs,
   onConfirm,
@@ -39,7 +46,7 @@ function JobsList({
           <li key={job.id}>
             <p>{STATUS_LABEL[job.status] ?? job.status}</p>
             {(job.tracks ?? []).map((track, index) => (
-              <p key={`${track.title}-${index}`}>{track.title} · {track.state}</p>
+              <p key={`${track.title}-${index}`}>{track.title} · {TRACK_STATE[track.state] ?? track.state}</p>
             ))}
             {job.log ? <pre>{job.log}</pre> : null}
             {job.status === "aguardando_confirmacao" && (
