@@ -49,20 +49,30 @@ def search_releases(query: str, get_json, settings: DeejaySettings):
     return visible_releases(ordered, settings.ban_compilations)
 
 
-def release_tracks(mbid: str, get_json) -> list[Track]:
+def release_detail(mbid: str, get_json) -> tuple[dict, list[Track]]:
     _throttle()
     payload = get_json(f"https://musicbrainz.org/ws/2/release/{mbid}", {"inc": "recordings", "fmt": "json"})
+    credit = (payload.get("artist-credit") or [{}])[0]
+    header = {
+        "title": payload.get("title") or "",
+        "artist": credit.get("name") or "",
+        "date": str(payload.get("date") or ""),
+    }
     tracks = []
     for medium in payload.get("media") or []:
         for raw in medium.get("tracks") or []:
             recording = raw.get("recording") or {}
             length = recording.get("length")
-            credit = (raw.get("artist-credit") or payload.get("artist-credit") or [{}])[0]
+            track_credit = (raw.get("artist-credit") or payload.get("artist-credit") or [{}])[0]
             tracks.append(Track(
                 recording_id=recording.get("id") or "",
                 position=int(raw.get("position") or len(tracks) + 1),
                 title=raw.get("title") or recording.get("title") or "",
-                artist=credit.get("name") or "",
+                artist=track_credit.get("name") or "",
                 length_seconds=None if length is None else float(length) / 1000,
             ))
-    return tracks
+    return header, tracks
+
+
+def release_tracks(mbid: str, get_json) -> list[Track]:
+    return release_detail(mbid, get_json)[1]

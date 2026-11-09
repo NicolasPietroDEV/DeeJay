@@ -12,13 +12,14 @@ from mutagen import File as MutagenFile
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from server.commands import beet_catalog_args, config_with_duplicate_action, yt_search_args
 from server.confidence import confidence
 from server.domain import Candidate, DeejaySettings, Release, Track
 from server.jobs import JobStore
 from server.library_index import adapt_track_lines, already_in_library, mark_cataloged
-from server.musicbrainz import release_tracks, search_releases
+from server.musicbrainz import release_detail, release_tracks, search_releases
 from server.paths import beets_dir, ensure_directories, music_dir
 from server.settings_store import (
     apply_form,
@@ -37,6 +38,7 @@ _CONFIG_LOG = "O config.yaml não pôde ser lido."
 _TRACK_FORMAT = "mb_trackid:$mb_trackid\t$artist\t$title\t$path"
 _AUDIO_SUFFIXES = {".flac", ".mp3", ".m4a", ".ogg", ".opus", ".wav", ".aac", ".webm"}
 _ROOT = Path(__file__).resolve().parents[1]
+_YTDLP_SLOTS = threading.BoundedSemaphore(2)
 
 
 class ProxyError(Exception):
@@ -143,14 +145,46 @@ def _editor_error() -> JSONResponse:
 
 
 def _run(args: list[str], env=None) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        args,
-        capture_output=True,
-        text=True,
-        check=False,
-        stdin=subprocess.DEVNULL,
-        env=env,
-    )
+    slot = bool(args) and args[0] == "yt-dlp"
+    if slot:
+        _YTDLP_SLOTS.acquire()
+    try:
+        return subprocess.run(
+            args,
+            capture_output=True,
+            text=True,
+            check=False,
+            stdin=subprocess.DEVNULL,
+            env=env,
+        )
+    finally:
+        if slot:
+            _YTDLP_SLOTS.release()
+
+
+def _stamp_release(store: JobStore, job_id: str, header: dict, found: list) -> None:
+    positions: dict[str, int] = {}
+    for track in found:
+        positions.setdefault(track.recording_id, track.position)
+    job = store.get(job_id)
+    for track in job["tracks"]:
+        track["album"] = header["title"]
+        track["albumartist"] = header["artist"]
+        track["date"] = header["date"]
+        position = positions.get(track.get("recording_id") or "")
+        if position is not None:
+            track["tracknumber"] = str(position)
+    store._replace(job)
+
+
+class _Spa(StaticFiles):
+    async def get_response(self, path: str, scope):
+        try:
+            return await super().get_response(path, scope)
+        except StarletteHTTPException as exc:
+            if exc.status_code != 404 or scope["path"].startswith("/api"):
+                raise
+            return await super().get_response("index.html", scope)
 
 
 class Deps:
@@ -163,6 +197,9 @@ class Deps:
 
     def tracks(self, mbid):
         return release_tracks(mbid, _mb_get)
+
+    def release(self, mbid):
+        return release_detail(mbid, _mb_get)
 
     def candidates(self, track, query, proxy):
         result = _run(yt_search_args(query, proxy or ""))
@@ -326,6 +363,10 @@ def create_app(deps=None) -> FastAPI:
                     failed["log"] = _CONFIG_LOG
                     store._replace(failed)
                     return
+                lookup = getattr(deps, "release", None)
+                if lookup is not None:
+                    header, found = lookup(store.get(job_id)["release_mbid"])
+                    _stamp_release(store, job_id, header, found)
                 store.run_job(
                     job_id,
                     deps.run_command,
@@ -534,7 +575,7 @@ def create_app(deps=None) -> FastAPI:
     dist = _ROOT / "web" / "dist"
     public = _ROOT / "web" / "public"
     if dist.is_dir():
-        app.mount("/", StaticFiles(directory=dist, html=True), name="web")
+        app.mount("/", _Spa(directory=dist, html=True), name="web")
     elif public.is_dir():
-        app.mount("/", StaticFiles(directory=public), name="web")
+        app.mount("/", _Spa(directory=public, html=True), name="web")
     return app

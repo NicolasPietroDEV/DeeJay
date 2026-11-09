@@ -311,6 +311,10 @@ def test_default_job_passes_download_tags(monkeypatch, tmp_path):
         started.set()
 
     monkeypatch.setattr("server.jobs.JobStore.run_job", fake_run_job)
+    monkeypatch.setattr(
+        "server.app.Deps.release",
+        lambda self, mbid: ({"title": "Album", "artist": "Artist", "date": "1999"}, []),
+    )
     from server.app import write_download_tags
 
     client = TestClient(create_app())
@@ -457,3 +461,104 @@ def test_unreadable_config_fails_job_without_commands(monkeypatch, tmp_path):
     assert job.get("status") == "failed"
     assert "config" in job.get("log", "").lower()
     assert calls == []
+
+
+def test_review_post_fills_release_tags(monkeypatch, tmp_path):
+    _env(monkeypatch, tmp_path)
+    monkeypatch.setenv("INBOX_DIR", str(tmp_path / "inbox"))
+    monkeypatch.setattr("server.app.shutil.which", lambda name: "/usr/bin/tool")
+    monkeypatch.setattr("server.app.subprocess.run", lambda *args, **kwargs: _completed(0))
+    monkeypatch.setattr("server.musicbrainz._LAST", 0.0)
+    payload = {
+        "title": "OK Computer",
+        "date": "1997-05-21",
+        "artist-credit": [{"name": "Radiohead"}],
+        "media": [{"tracks": [{
+            "position": 2,
+            "title": "Paranoid Android",
+            "recording": {"id": "rec-1", "length": 383000},
+            "artist-credit": [{"name": "Radiohead"}],
+        }]}],
+    }
+    calls = []
+
+    def fake_get(url, params):
+        calls.append((url, params))
+        return payload
+
+    monkeypatch.setattr("server.app._mb_get", fake_get)
+    seen = []
+    monkeypatch.setattr("server.app.write_download_tags", lambda path, tags: seen.append(dict(tags)))
+    client = TestClient(create_app())
+    response = client.post("/api/jobs", json={
+        "release_mbid": "rel-1",
+        "tracks": [{
+            "recording_id": "rec-1",
+            "title": "Paranoid Android",
+            "artist": "Radiohead",
+            "url": "https://music.youtube.com/watch?v=a",
+            "selected": True,
+        }],
+    })
+    assert response.status_code == 200
+    deadline = time.time() + 2
+    while time.time() < deadline and not seen:
+        time.sleep(0.02)
+    assert calls == [(
+        "https://musicbrainz.org/ws/2/release/rel-1",
+        {"inc": "recordings", "fmt": "json"},
+    )]
+    assert seen == [{
+        "artist": "Radiohead",
+        "album": "OK Computer",
+        "albumartist": "Radiohead",
+        "title": "Paranoid Android",
+        "tracknumber": "2",
+        "date": "1997-05-21",
+        "musicbrainz_albumid": "rel-1",
+        "musicbrainz_trackid": "rec-1",
+    }]
+
+
+def test_ytdlp_permits_stop_at_two(monkeypatch):
+    from server.app import _YTDLP_SLOTS, _run
+
+    monkeypatch.setattr("server.app.subprocess.run", lambda *args, **kwargs: _completed(0))
+    first = _YTDLP_SLOTS.acquire(blocking=False)
+    second = _YTDLP_SLOTS.acquire(blocking=False)
+    try:
+        assert first and second
+        assert _YTDLP_SLOTS.acquire(blocking=False) is False
+        assert _run(["beet", "ls"]).returncode == 0
+    finally:
+        if second:
+            _YTDLP_SLOTS.release()
+        if first:
+            _YTDLP_SLOTS.release()
+
+
+def test_client_routes_reload_index(monkeypatch, tmp_path):
+    _env(monkeypatch, tmp_path)
+    monkeypatch.setattr("server.app.shutil.which", lambda name: "/usr/bin/tool")
+    root = tmp_path / "root"
+    dist = root / "web" / "dist"
+    dist.mkdir(parents=True)
+    index = "<!doctype html><title>DeeJay</title>"
+    png = b"\x89PNG\r\n\x1a\n"
+    (dist / "index.html").write_text(index)
+    (dist / "Deejay.png").write_bytes(png)
+    monkeypatch.setattr("server.app._ROOT", root)
+
+    class Deps:
+        def settings(self):
+            return DeejaySettings("", True, False)
+
+    client = TestClient(create_app(Deps()))
+    for path in ("/library", "/jobs", "/settings", "/review/rel-1"):
+        response = client.get(path)
+        assert response.status_code == 200
+        assert response.text == index
+    missing = client.get("/api/missing")
+    assert missing.status_code == 404
+    assert missing.text != index
+    assert client.get("/Deejay.png").content == png

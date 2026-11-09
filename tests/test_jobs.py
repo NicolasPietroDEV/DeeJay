@@ -2,7 +2,15 @@ import json
 import threading
 from pathlib import Path
 
+import pytest
+
 from server.jobs import JobStore
+from server.paths import inbox_dir
+
+
+@pytest.fixture(autouse=True)
+def _inbox_dir(monkeypatch, tmp_path):
+    monkeypatch.setenv("INBOX_DIR", str(tmp_path / "inbox"))
 
 _SKIP = "import:\n  duplicate_action: skip\n"
 _REMOVE = "import:\n  duplicate_action: remove\n"
@@ -300,6 +308,26 @@ def test_merge_and_upgrade_pause_like_remove(tmp_path: Path):
     store.run_job(job["id"], run_empty, [], "remove", _REMOVE)
     assert store.get(job["id"])["status"] == "done"
     assert _beet_imports(calls)
+
+
+def test_downloads_land_in_inbox_dir(tmp_path: Path):
+    store = JobStore(tmp_path / "beets" / "jobs.json")
+    job = store.create_job("rel", [_track("a")])
+    store.run_job(job["id"], lambda args: 0, [], "skip", _SKIP)
+    assert (inbox_dir() / job["id"]).is_dir()
+    assert not (store.path.parent / "inbox").exists()
+
+
+def test_confirmation_includes_folder_the_deletion_would_empty(tmp_path: Path):
+    library = tmp_path / "Album"
+    library.mkdir()
+    track = library / "only.m4a"
+    track.write_bytes(b"audio")
+    store = JobStore(tmp_path / "jobs.json")
+    job = store.create_job("rel", [_track("a")])
+    store.run_job(job["id"], lambda args: 0, [str(track)], "remove", _REMOVE)
+    assert track.is_file()
+    assert str(library) in store.get(job["id"])["deletion"]
 
 
 def test_concurrent_create_job_keeps_distinct_ids(tmp_path):

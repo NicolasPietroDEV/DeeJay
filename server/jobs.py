@@ -3,10 +3,27 @@ import threading
 from pathlib import Path
 
 from server.commands import beet_import_new_args, config_with_duplicate_action, yt_download_args
+from server.paths import inbox_dir
 
 DESTRUCTIVE = {"remove", "merge", "upgrade"}
 ACTIVE = {"queued", "downloading", "aguardando_confirmacao", "importing"}
 _TAG_KEYS = ("artist", "album", "albumartist", "title", "tracknumber", "date")
+
+
+def _with_empty_parents(paths: list[str]) -> list[str]:
+    # shortcut: only the matched file's parent, walk further when an emptied folder's parent should go too
+    listed = list(paths)
+    known = {Path(item) for item in listed}
+    for raw in paths:
+        parent = Path(raw).parent
+        if parent == parent.parent or parent in known or not parent.is_dir():
+            continue
+        entries = list(parent.iterdir())
+        if not entries or any(not entry.is_file() or entry not in known for entry in entries):
+            continue
+        known.add(parent)
+        listed.append(str(parent))
+    return listed
 
 
 def _write_nothing(path, tags) -> None:
@@ -74,7 +91,7 @@ class JobStore:
         job = self.get(job_id)
         job["status"] = "downloading"
         self._replace(job)
-        folder = self.path.parent / "inbox" / job_id
+        folder = inbox_dir() / job_id
         folder.mkdir(parents=True, exist_ok=True)
         failed = False
         succeeded = False
@@ -98,7 +115,7 @@ class JobStore:
             return
         if duplicate_action in DESTRUCTIVE and existing_paths:
             job["status"] = "aguardando_confirmacao"
-            job["deletion"] = existing_paths
+            job["deletion"] = _with_empty_parents(existing_paths)
             job["pending_action"] = duplicate_action
             job["beets_text"] = beets_text
             self._replace(job)
@@ -126,7 +143,7 @@ class JobStore:
             self._save(jobs)
 
     def _import(self, job, run_command, beets_text, action, had_failure) -> None:
-        folder = self.path.parent / "inbox" / job["id"]
+        folder = inbox_dir() / job["id"]
         config = folder / "import-config.yaml"
         config.write_text(config_with_duplicate_action(beets_text, action))
         job["status"] = "importing"
