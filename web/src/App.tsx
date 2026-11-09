@@ -1,6 +1,9 @@
 import { Link, Route, Routes } from "react-router-dom";
+import { JobsPage } from "./pages/JobsPage";
+import { LibraryPage } from "./pages/LibraryPage";
 import { ReviewPage } from "./pages/ReviewPage";
 import { SearchPage } from "./pages/SearchPage";
+import { SettingsPage } from "./pages/SettingsPage";
 
 export function App() {
   return (
@@ -18,9 +21,9 @@ export function App() {
         <Routes>
           <Route path="/" element={<SearchPage />} />
           <Route path="/review/:mbid" element={<ReviewPage />} />
-          <Route path="/library" element={<h1>Biblioteca</h1>} />
-          <Route path="/jobs" element={<h1>Processos</h1>} />
-          <Route path="/settings" element={<h1>Ajustes</h1>} />
+          <Route path="/library" element={<LibraryPage />} />
+          <Route path="/jobs" element={<JobsPage />} />
+          <Route path="/settings" element={<SettingsPage />} />
         </Routes>
       </main>
     </>
