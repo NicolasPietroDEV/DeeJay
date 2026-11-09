@@ -164,13 +164,17 @@ def _run(args: list[str], env=None) -> subprocess.CompletedProcess:
 
 def _stamp_release(store: JobStore, job_id: str, header: dict, found: list) -> None:
     positions: dict[str, int] = {}
+    artists: dict[str, str] = {}
     for track in found:
         positions.setdefault(track.recording_id, track.position)
+        artists.setdefault(track.recording_id, track.artist)
     job = store.get(job_id)
     for track in job["tracks"]:
         track["album"] = header["title"]
         track["albumartist"] = header["artist"]
         track["date"] = header["date"]
+        if not track.get("artist"):
+            track["artist"] = artists.get(track.get("recording_id") or "") or header["artist"]
         position = positions.get(track.get("recording_id") or "")
         if position is not None:
             track["tracknumber"] = str(position)

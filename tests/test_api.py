@@ -506,7 +506,7 @@ def test_review_post_fills_release_tags(monkeypatch, tmp_path):
         time.sleep(0.02)
     assert calls == [(
         "https://musicbrainz.org/ws/2/release/rel-1",
-        {"inc": "recordings", "fmt": "json"},
+        {"inc": "recordings+artist-credits", "fmt": "json"},
     )]
     assert seen == [{
         "artist": "Radiohead",

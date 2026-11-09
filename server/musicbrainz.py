@@ -51,7 +51,10 @@ def search_releases(query: str, get_json, settings: DeejaySettings):
 
 def release_detail(mbid: str, get_json) -> tuple[dict, list[Track]]:
     _throttle()
-    payload = get_json(f"https://musicbrainz.org/ws/2/release/{mbid}", {"inc": "recordings", "fmt": "json"})
+    payload = get_json(
+        f"https://musicbrainz.org/ws/2/release/{mbid}",
+        {"inc": "recordings+artist-credits", "fmt": "json"},
+    )
     credit = (payload.get("artist-credit") or [{}])[0]
     header = {
         "title": payload.get("title") or "",
