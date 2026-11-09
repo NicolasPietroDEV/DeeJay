@@ -7,6 +7,7 @@ from pathlib import Path
 
 import httpx
 import yaml
+from mutagen import File as MutagenFile
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -15,7 +16,7 @@ from server.commands import beet_catalog_args, yt_search_args
 from server.confidence import confidence
 from server.domain import Candidate, DeejaySettings, Release, Track
 from server.jobs import JobStore
-from server.library_index import already_in_library, mark_cataloged
+from server.library_index import adapt_track_lines, already_in_library, mark_cataloged
 from server.musicbrainz import release_tracks, search_releases
 from server.paths import beets_dir, ensure_directories, music_dir
 from server.settings_store import (
@@ -30,6 +31,8 @@ from server.settings_store import (
 _USER_AGENT = "DeeJay/0.1 (homelab music importer)"
 _PROXY_BODY = {"error": "proxy", "detail": "Falha no proxy. Confira o campo em Ajustes."}
 _LIBRARY_FORMAT = "$mb_albumid\t$artist\t$title\t$path"
+_TRACK_FORMAT = "mb_trackid:$mb_trackid\t$artist\t$title\t$path"
+_AUDIO_SUFFIXES = {".flac", ".mp3", ".m4a", ".ogg", ".opus", ".wav", ".aac", ".webm"}
 _ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -74,6 +77,34 @@ def _candidate_json(item) -> dict:
             "confidence": item.confidence,
         }
     return item
+
+
+def _downloaded_file(path: Path) -> Path | None:
+    path = Path(path)
+    if path.is_file():
+        return path
+    marker = ".%(ext)s"
+    if marker not in path.name or not path.parent.is_dir():
+        return None
+    prefix = path.name.split(marker, 1)[0]
+    found = [item for item in path.parent.iterdir() if item.is_file() and item.name.startswith(prefix + ".")]
+    audio = [item for item in found if item.suffix.lower() in _AUDIO_SUFFIXES]
+    chosen = audio or found
+    return sorted(chosen)[0] if chosen else None
+
+
+def write_download_tags(path, tags: dict) -> None:
+    target = _downloaded_file(path)
+    if target is None:
+        return
+    audio = MutagenFile(target, easy=True)
+    if audio is None:
+        return
+    for key, value in tags.items():
+        if value is None:
+            continue
+        audio[key] = str(value)
+    audio.save()
 
 
 def _run(args: list[str], env=None) -> subprocess.CompletedProcess:
@@ -144,8 +175,9 @@ class Deps:
         return [line for line in (result.stdout or "").splitlines() if line.strip()]
 
     def track_lines(self):
-        result = _run(["beet", "ls", "-f", "mb_trackid:$mb_trackid\t$artist\t$title\t$path"])
-        return [line for line in (result.stdout or "").splitlines() if line.strip()]
+        result = _run(["beet", "ls", "-f", _TRACK_FORMAT])
+        raw = [line for line in (result.stdout or "").splitlines() if line.strip()]
+        return adapt_track_lines(raw)
 
     def album_ids(self):
         return {line.split("\t", 1)[0] for line in self.library_lines() if line.split("\t", 1)[0]}
@@ -183,6 +215,8 @@ def create_app(deps=None) -> FastAPI:
     if deps is None:
         deps = Deps()
     lock = threading.Lock()
+    # Job ids only. The import lock stays held for the whole download, so the next POST can still return.
+    ids = threading.Lock()
     app = FastAPI()
 
     @app.exception_handler(ProxyError)
@@ -243,6 +277,8 @@ def create_app(deps=None) -> FastAPI:
         return str((data.get("import") or {}).get("duplicate_action") or "skip")
 
     def start_job(job_id: str, tracks: list[dict]) -> None:
+        writer = write_download_tags if default_deps else None
+
         def run():
             with lock:
                 store.run_job(
@@ -251,6 +287,7 @@ def create_app(deps=None) -> FastAPI:
                     existing_paths(tracks),
                     duplicate_action(),
                     deps.beets_text(),
+                    write_tags=writer,
                     proxy=deps.settings().ytdlp_proxy,
                 )
 
@@ -316,7 +353,8 @@ def create_app(deps=None) -> FastAPI:
     def create_job(body: dict):
         tracks = body.get("tracks") or []
         warnings = store.warnings(deps.catalog_done())
-        job = store.create_job(body.get("release_mbid") or "", tracks)
+        with ids:
+            job = store.create_job(body.get("release_mbid") or "", tracks)
         start_job(job["id"], tracks)
         return {"id": job["id"], "warnings": warnings}
 
@@ -403,9 +441,10 @@ def create_app(deps=None) -> FastAPI:
 
         def catalog():
             with lock:
-                job = store.create_job("catalog", [])
-                job["status"] = "importing"
-                store._replace(job)
+                with ids:
+                    job = store.create_job("catalog", [])
+                    job["status"] = "importing"
+                    store._replace(job)
                 code = 1
                 log = ""
                 try:
