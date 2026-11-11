@@ -1,0 +1,14 @@
+.superpowers/
+.venv/
+__pycache__/
+.pytest_cache/
+*.pyc
+web/node_modules/
+web/dist/
+data/
+music/
+*.opus
+*.db
+*.db-*
+.env
+.DS_Store
