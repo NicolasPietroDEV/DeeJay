@@ -14,7 +14,7 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from server.commands import beet_catalog_args, config_with_duplicate_action, yt_search_args
+from server.commands import beet_catalog_args, config_for_catalog, yt_search_args
 from server.confidence import confidence
 from server.domain import Candidate, DeejaySettings, Release, Track
 from server.jobs import JobStore
@@ -615,8 +615,8 @@ def create_app(deps=None) -> FastAPI:
                 log = ""
                 temp_config = None
                 try:
-                    # skip: a user duplicate_action of remove, merge, or upgrade must not delete files
-                    rewritten = config_with_duplicate_action((beets / "config.yaml").read_text(), "skip")
+                    # read-only: do not move, copy, rewrite, or apply remove/merge/upgrade
+                    rewritten = config_for_catalog((beets / "config.yaml").read_text())
                     temp_config = _temp_yaml(rewritten)
                     completed = _run(
                         ["beet", "--config", str(temp_config), *beet_catalog_args(music)[1:]],

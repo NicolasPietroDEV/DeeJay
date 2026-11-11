@@ -3,6 +3,7 @@ import threading
 from pathlib import Path
 
 import pytest
+import yaml
 
 from server.jobs import JobStore
 from server.paths import inbox_dir
@@ -159,8 +160,12 @@ def test_confirm_delete_imports_with_pending_remove(tmp_path: Path):
     config_path = command[command.index("--config") + 1]
     assert command[:4] == ["beet", "--config", config_path, "import"]
     assert command[4:7] == ["-A", "-q", "-m"]
+    written = Path(config_path).read_text()
+    loaded = yaml.safe_load(written)["import"]
+    assert loaded["duplicate_action"] == "remove"
+    assert loaded["incremental"] is False
+    assert loaded["duplicate_keys"]["album"].split() == ["albumartist", "album", "mb_albumid"]
     assert not any(args[0] == "beet" and "remove" in args for args in calls)
-    assert "duplicate_action: remove" in Path(config_path).read_text()
 
 
 def test_confirm_after_failed_download_is_done_with_failures(tmp_path: Path):
@@ -353,6 +358,108 @@ def test_create_job_defaults_blank_release_names(tmp_path):
     job = JobStore(tmp_path / "jobs.json").create_job("rel", [])
     assert job["title"] == ""
     assert job["artist"] == ""
+
+
+def _leave_audio(job_id: str, names: list[str]) -> list[Path]:
+    folder = inbox_dir() / job_id
+    folder.mkdir(parents=True, exist_ok=True)
+    paths = []
+    for name in names:
+        path = folder / name
+        path.write_bytes(b"audio")
+        paths.append(path)
+    return paths
+
+
+def test_import_that_leaves_every_file_fails_and_retry_can_finish(tmp_path: Path):
+    store = JobStore(tmp_path / "jobs.json")
+    job = store.create_job("rel", [_track("a"), _track("b")])
+    files = _leave_audio(job["id"], ["a.opus", "b.opus"])
+    folder = files[0].parent
+
+    def run_command(args):
+        run_command.last_stderr = "\n".join(f"old {index}" for index in range(8)) + "\nfound duplicates: [342]\n"
+        run_command.last_stdout = "beet stdout\n"
+        return 0
+
+    store.run_job(job["id"], run_command, [], "skip", _SKIP)
+    saved = store.get(job["id"])
+    assert saved["status"] == "failed"
+    assert saved["log"].startswith(f"Nada foi importado. Os arquivos continuam em {folder}.")
+    assert "found duplicates: [342]" in saved["log"]
+    assert "beet stdout" in saved["log"]
+    assert "old 0" not in saved["log"]
+    assert all(path.is_file() for path in files)
+
+    def retry_command(args):
+        if args[0] == "beet":
+            for path in files:
+                path.unlink()
+        return 0
+
+    store.retry_import(job["id"], retry_command, _SKIP)
+    assert store.get(job["id"])["status"] == "done"
+    assert not any(path.exists() for path in files)
+
+
+def test_import_that_moves_some_files_is_done_with_failures(tmp_path: Path):
+    store = JobStore(tmp_path / "jobs.json")
+    job = store.create_job("rel", [_track("a"), _track("b")])
+    files = _leave_audio(job["id"], ["a.opus", "b.opus"])
+
+    def run_command(args):
+        if args[0] == "beet":
+            files[0].unlink()
+        return 0
+
+    store.run_job(job["id"], run_command, [], "skip", _SKIP)
+    saved = store.get(job["id"])
+    assert saved["status"] == "done_with_failures"
+    assert saved["log"].startswith(f"Alguns arquivos não foram importados. Os que sobraram continuam em {files[0].parent}.")
+    assert files[1].is_file()
+    assert not files[0].exists()
+
+
+def test_import_that_moves_every_file_is_done(tmp_path: Path):
+    store = JobStore(tmp_path / "jobs.json")
+    job = store.create_job("rel", [_track("a"), _track("b")])
+    files = _leave_audio(job["id"], ["a.opus", "b.opus"])
+
+    def run_command(args):
+        if args[0] == "beet":
+            for path in files:
+                path.unlink()
+        return 0
+
+    store.run_job(job["id"], run_command, [], "skip", _SKIP)
+    saved = store.get(job["id"])
+    assert saved["status"] == "done"
+    assert saved["log"] == ""
+    assert not any(path.exists() for path in files)
+
+
+def test_unmoved_file_after_a_failed_download_is_not_partial_success(tmp_path: Path):
+    store = JobStore(tmp_path / "jobs.json")
+    job = store.create_job("rel", [
+        _track("a", "https://music.youtube.com/watch?v=a"),
+        _track("b", "https://music.youtube.com/watch?v=b"),
+    ])
+    folder = inbox_dir() / job["id"]
+
+    def run_command(args):
+        if args[0] == "yt-dlp" and args[-1].endswith("v=a"):
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / "a.opus").write_bytes(b"audio")
+            return 0
+        if args[0] == "yt-dlp":
+            return 1
+        return 0
+
+    store.run_job(job["id"], run_command, [], "skip", _SKIP)
+    saved = store.get(job["id"])
+    assert saved["status"] == "failed"
+    assert saved["log"].startswith(f"Nada foi importado. Os arquivos continuam em {folder}.")
+    assert (folder / "a.opus").is_file()
 
 
 def test_failed_track_stores_stderr_line_and_all_failed_log(tmp_path):

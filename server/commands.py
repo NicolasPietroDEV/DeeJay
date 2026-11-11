@@ -33,11 +33,46 @@ def beet_import_new_args(folder: Path) -> list[str]:
 
 
 def beet_catalog_args(music: Path) -> list[str]:
-    return ["beet", "import", "-A", "-C", "-W", "-q", str(music)]
+    return ["beet", "import", "-A", "-C", "-M", "-W", "-q", str(music)]
 
 
 def config_with_duplicate_action(text: str, action: str) -> str:
     data = yaml.safe_load(text) or {}
     data.setdefault("import", {})
     data["import"]["duplicate_action"] = action
+    return yaml.safe_dump(data, sort_keys=False)
+
+
+def _album_duplicate_keys(value) -> str:
+    if isinstance(value, str):
+        parts = value.split()
+    elif isinstance(value, list):
+        parts = [str(part) for part in value]
+    else:
+        parts = ["albumartist", "album"]
+    if "mb_albumid" not in parts:
+        parts.append("mb_albumid")
+    return " ".join(parts)
+
+
+def config_for_new_import(text: str, action: str) -> str:
+    # albumartist+album matches another edition and skip drops the whole release; that skip is still logged, so a retry never runs.
+    data = yaml.safe_load(config_with_duplicate_action(text, action)) or {}
+    imported = data.setdefault("import", {})
+    keys = imported.get("duplicate_keys")
+    if not isinstance(keys, dict):
+        keys = {}
+    keys["album"] = _album_duplicate_keys(keys.get("album"))
+    imported["duplicate_keys"] = keys
+    imported["incremental"] = False
+    return yaml.safe_dump(data, sort_keys=False)
+
+
+def config_for_catalog(text: str) -> str:
+    # An existing library is only indexed. move/copy/write would relocate or rewrite those files.
+    data = yaml.safe_load(config_with_duplicate_action(text, "skip")) or {}
+    imported = data.setdefault("import", {})
+    imported["move"] = False
+    imported["copy"] = False
+    imported["write"] = False
     return yaml.safe_dump(data, sort_keys=False)

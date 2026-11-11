@@ -2,12 +2,13 @@ import json
 import threading
 from pathlib import Path
 
-from server.commands import beet_import_new_args, config_with_duplicate_action, yt_download_args
+from server.commands import beet_import_new_args, config_for_new_import, yt_download_args
 from server.paths import inbox_dir
 
 DESTRUCTIVE = {"remove", "merge", "upgrade"}
 ACTIVE = {"queued", "downloading", "aguardando_confirmacao", "importing"}
 _TAG_KEYS = ("artist", "album", "albumartist", "title", "tracknumber", "date")
+_AUDIO_SUFFIXES = {".flac", ".mp3", ".m4a", ".ogg", ".opus", ".wav", ".aac", ".webm"}
 
 
 def _with_empty_parents(paths: list[str]) -> list[str]:
@@ -47,6 +48,35 @@ def _captured_text(run_command, local_name: str, attr: str) -> str:
 
 def _stderr_text(run_command) -> str:
     return _captured_text(run_command, "_stderr", "last_stderr")
+
+
+def _stdout_text(run_command) -> str:
+    return _captured_text(run_command, "_stdout", "last_stdout")
+
+
+def _audio_paths(folder: Path) -> list[Path]:
+    if not folder.is_dir():
+        return []
+    return [
+        path for path in folder.iterdir() if path.is_file() and path.suffix.lower() in _AUDIO_SUFFIXES
+    ]
+
+
+def _command_tail(run_command) -> str:
+    lines = []
+    for text in (_stderr_text(run_command), _stdout_text(run_command)):
+        kept = [line.strip() for line in text.splitlines() if line.strip()]
+        lines.extend(kept[-6:])
+    return "\n".join(lines)[:500]
+
+
+def _left_behind_log(folder: Path, run_command, *, nothing: bool) -> str:
+    if nothing:
+        head = f"Nada foi importado. Os arquivos continuam em {folder}."
+    else:
+        head = f"Alguns arquivos não foram importados. Os que sobraram continuam em {folder}."
+    tail = _command_tail(run_command)
+    return f"{head}\n{tail}" if tail else head
 
 
 def _download_error(run_command) -> str:
@@ -178,13 +208,22 @@ class JobStore:
     def _import(self, job, run_command, beets_text, action, had_failure) -> None:
         folder = inbox_dir() / job["id"]
         config = folder / "import-config.yaml"
-        config.write_text(config_with_duplicate_action(beets_text, action))
+        config.write_text(config_for_new_import(beets_text, action))
         job["status"] = "importing"
         self._replace(job)
+        before = _audio_paths(folder)
         code = run_command(["beet", "--config", str(config), *beet_import_new_args(folder)[1:]])
         if code != 0:
             job["status"] = "failed"
             job["log"] = "beet import failed"
         else:
-            job["status"] = "done_with_failures" if had_failure else "done"
+            remained = [path for path in before if path.exists()]
+            if before and len(remained) == len(before):
+                job["status"] = "failed"
+                job["log"] = _left_behind_log(folder, run_command, nothing=True)
+            elif remained:
+                job["status"] = "done_with_failures"
+                job["log"] = _left_behind_log(folder, run_command, nothing=False)
+            else:
+                job["status"] = "done_with_failures" if had_failure else "done"
         self._replace(job)

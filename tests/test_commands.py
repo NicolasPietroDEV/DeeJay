@@ -1,8 +1,12 @@
 from pathlib import Path
 
+import yaml
+
 from server.commands import (
     beet_catalog_args,
     beet_import_new_args,
+    config_for_catalog,
+    config_for_new_import,
     config_with_duplicate_action,
     yt_download_args,
     yt_search_args,
@@ -67,10 +71,33 @@ def test_beet_commands_never_remove():
     assert new[:4] == ["beet", "import", "-A", "-q"]
     assert "-m" in new
     assert "-C" not in new
-    assert catalog[:6] == ["beet", "import", "-A", "-C", "-W", "-q"]
+    assert catalog[:7] == ["beet", "import", "-A", "-C", "-M", "-W", "-q"]
     assert "/music" == catalog[-1]
     assert "remove" not in new
     assert "remove" not in catalog
+
+
+def test_new_import_matches_release_id_and_does_not_reuse_incremental_history():
+    original = (
+        "directory: /music\n"
+        "import:\n"
+        "  move: yes\n"
+        "  incremental: yes\n"
+        "  duplicate_action: remove\n"
+        "  duplicate_keys:\n"
+        "    item: artist title\n"
+    )
+    copied = yaml.safe_load(config_for_new_import(original, "remove"))
+    imported = copied["import"]
+    assert imported["duplicate_action"] == "remove"
+    assert imported["incremental"] is False
+    assert imported["move"] is True
+    assert imported["duplicate_keys"]["album"].split() == ["albumartist", "album", "mb_albumid"]
+    assert imported["duplicate_keys"]["item"] == "artist title"
+    assert "incremental: yes" in original
+    catalog = yaml.safe_load(config_for_catalog(original))["import"]
+    assert catalog["incremental"] is True
+    assert "mb_albumid" not in yaml.safe_dump(catalog)
 
 
 def test_refusal_forces_skip_in_a_copy():
@@ -78,3 +105,30 @@ def test_refusal_forces_skip_in_a_copy():
     copied = config_with_duplicate_action(original, "skip")
     assert "duplicate_action: skip" in copied
     assert original == "import:\n  duplicate_action: remove\n"
+
+
+def test_catalog_is_read_only_and_new_import_still_moves():
+    source = (
+        "directory: /music\n"
+        "import:\n"
+        "  copy: no\n"
+        "  move: yes\n"
+        "  write: yes\n"
+        "  duplicate_action: remove\n"
+    )
+    catalog = yaml.safe_load(config_for_catalog(source))["import"]
+    assert catalog["duplicate_action"] == "skip"
+    assert catalog["move"] is False
+    assert catalog["copy"] is False
+    assert catalog["write"] is False
+    assert "move: yes" in source
+    fresh = yaml.safe_load(config_with_duplicate_action(source, "skip"))["import"]
+    assert fresh["duplicate_action"] == "skip"
+    assert fresh["move"] is True
+    assert fresh["copy"] is False
+    assert fresh["write"] is True
+    new = beet_import_new_args(Path("/data/inbox/job"))
+    assert "-m" in new and "-M" not in new and "-C" not in new
+    args = beet_catalog_args(Path("/music"))
+    for flag in ("-M", "-C", "-W", "-A", "-q"):
+        assert flag in args

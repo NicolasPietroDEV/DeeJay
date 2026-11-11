@@ -346,8 +346,12 @@ def test_catalog_forces_skip_and_keeps_user_config(monkeypatch, tmp_path):
     _wait_catalog(beets)
     args = captured["args"]
     assert args[0] == "beet" and "--config" in args
-    assert "-A" in args and "-C" in args and "-W" in args and "-q" in args
+    assert "-A" in args and "-C" in args and "-M" in args and "-W" in args and "-q" in args
+    assert "-m" not in args
     assert "duplicate_action: skip" in captured["temp"]
+    assert "move: false" in captured["temp"]
+    assert "copy: false" in captured["temp"]
+    assert "write: false" in captured["temp"]
     assert (beets / "config.yaml").read_text() == user
 
 
