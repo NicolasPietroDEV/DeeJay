@@ -1,3 +1,4 @@
+import shutil
 from pathlib import Path
 from urllib.parse import quote_plus
 
@@ -14,12 +15,17 @@ def _proxy(args: list[str], proxy: str) -> list[str]:
     return args
 
 
+def js_runtime_args(which=shutil.which) -> list[str]:
+    return ["--js-runtimes", "node"] if which("node") else []
+
+
 def yt_search_args(query: str, proxy: str) -> list[str]:
-    return ["yt-dlp", *_proxy(["-J", "--flat-playlist", "--playlist-end", "5", yt_search_url(query)], proxy)]
+    return ["yt-dlp", *_proxy(["-J", "--playlist-end", "5", yt_search_url(query)], proxy)]
 
 
-def yt_download_args(url: str, output: Path, proxy: str) -> list[str]:
-    return ["yt-dlp", *_proxy(["-x", "-o", str(output), url], proxy)]
+def yt_download_args(url: str, output: Path, proxy: str, runtime=None) -> list[str]:
+    flags = js_runtime_args() if runtime is None else runtime
+    return ["yt-dlp", *_proxy([*flags, "-x", "-o", str(output), url], proxy)]
 
 
 def beet_import_new_args(folder: Path) -> list[str]:

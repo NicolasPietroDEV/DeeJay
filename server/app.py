@@ -71,6 +71,24 @@ def _release_json(item: Release) -> dict:
     }
 
 
+def _names(value) -> list[str]:
+    if isinstance(value, str):
+        return [value] if value else []
+    if isinstance(value, dict):
+        name = value.get("name") or ""
+        return [name] if name else []
+    if isinstance(value, list):
+        names = []
+        for item in value:
+            names.extend(_names(item))
+        return names
+    return []
+
+
+def _artist_signal(entry: dict, channel: str) -> str:
+    return " ".join(part for part in [channel, *_names(entry.get("artists")), *_names(entry.get("artist"))] if part)
+
+
 def _candidate_json(item) -> dict:
     if isinstance(item, Candidate):
         return {
@@ -217,6 +235,7 @@ class Deps:
         except json.JSONDecodeError:
             return []
         found = []
+        seen: set[str] = set()
         for entry in entries:
             if not entry:
                 continue
@@ -230,6 +249,10 @@ class Deps:
                 url = f"https://music.youtube.com/watch?v={video_id}"
             else:
                 continue
+            if video_id and video_id in seen:
+                continue
+            if video_id:
+                seen.add(video_id)
             title = entry.get("title") or ""
             channel = entry.get("channel") or entry.get("uploader") or ""
             duration = entry.get("duration")
@@ -241,7 +264,12 @@ class Deps:
                 channel=channel,
                 duration=duration,
                 confidence=confidence(
-                    track.title, track.artist, track.length_seconds, title, channel, duration,
+                    track.title,
+                    track.artist,
+                    track.length_seconds,
+                    title,
+                    _artist_signal(entry, channel),
+                    duration,
                 ),
             ))
         return found

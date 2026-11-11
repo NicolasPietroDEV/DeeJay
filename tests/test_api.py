@@ -562,3 +562,41 @@ def test_client_routes_reload_index(monkeypatch, tmp_path):
     assert missing.status_code == 404
     assert missing.text != index
     assert client.get("/Deejay.png").content == png
+
+
+def test_candidates_use_artists_and_duration_and_drop_repeat_ids(monkeypatch, tmp_path):
+    _env(monkeypatch, tmp_path)
+    payload = {"entries": [
+        {
+            "id": "good", "title": "Paranoid Android", "channel": "Topic", "duration": 383,
+            "artists": [{"name": "Radiohead"}], "artist": "Radiohead",
+        },
+        {"id": "good", "title": "Paranoid Android duplicate", "duration": 383, "artists": ["Radiohead"]},
+        {
+            "id": "wrong-artist", "title": "Paranoid Android", "channel": "Someone", "duration": 383,
+            "artists": ["Not Them"], "artist": "Not Them",
+        },
+        {
+            "id": "wrong-length", "title": "Paranoid Android", "channel": "Radiohead", "duration": 20,
+            "artists": ["Radiohead"],
+        },
+    ]}
+
+    def fake_run(args, env=None):
+        assert args[0] == "yt-dlp"
+        assert "--flat-playlist" not in args
+        assert "--js-runtimes" not in args
+        return _completed(0, json.dumps(payload))
+
+    monkeypatch.setattr("server.app._run", fake_run)
+    from server.app import Deps
+
+    found = Deps().candidates(Track("rec", 1, "Paranoid Android", "Radiohead", 383), "Radiohead Paranoid Android", "")
+    by_id = {item.video_id: item for item in found}
+    assert [item.video_id for item in found] == ["good", "wrong-artist", "wrong-length"]
+    assert by_id["good"].channel == "Topic"
+    assert by_id["good"].duration == 383
+    assert by_id["good"].confidence != 71
+    assert by_id["good"].confidence > by_id["wrong-artist"].confidence
+    assert by_id["good"].confidence > by_id["wrong-length"].confidence
+
