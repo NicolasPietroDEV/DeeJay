@@ -36,6 +36,16 @@ export type JobTrack = {
   selected: boolean;
 };
 
+export type Settings = {
+  search_concurrency?: number;
+};
+
+export function searchConcurrency(value: unknown) {
+  const n = Number(value);
+  if (!Number.isInteger(n)) return 1;
+  return Math.min(2, Math.max(1, n));
+}
+
 async function request<T = unknown>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(path, init);
   const body = (await response.json().catch(() => ({}))) as T & { error?: string; detail?: string };
@@ -51,19 +61,27 @@ function send(method: "POST" | "PUT", payload?: unknown): RequestInit {
   };
 }
 
-export function search(query: string) {
-  return request<{ releases: ReleaseHit[]; hidden_by_ban: boolean }>(
-    `/api/search?q=${encodeURIComponent(query)}`,
-  );
+export function search(fields: { artist?: string; track?: string; album?: string }) {
+  const params = new URLSearchParams();
+  if (fields.artist?.trim()) params.set("artist", fields.artist.trim());
+  if (fields.track?.trim()) params.set("track", fields.track.trim());
+  if (fields.album?.trim()) params.set("album", fields.album.trim());
+  return request<{ releases: ReleaseHit[]; hidden_by_ban: boolean }>(`/api/search?${params}`);
 }
 
 export function release(mbid: string) {
-  return request<{ tracks: ReleaseTrack[] }>(`/api/releases/${encodeURIComponent(mbid)}`);
+  return request<{
+    release?: { title?: string; artist?: string; date?: string };
+    tracks: ReleaseTrack[];
+  }>(`/api/releases/${encodeURIComponent(mbid)}`);
 }
 
-export function candidates(mbid: string) {
+export function candidatesFor(mbid: string, recordingIds: string[]) {
+  const params = new URLSearchParams();
+  for (const id of recordingIds) params.append("recording_id", id);
+  const query = params.toString();
   return request<{ tracks: { recording_id: string; candidates: Candidate[] }[] }>(
-    `/api/releases/${encodeURIComponent(mbid)}/candidates`,
+    `/api/releases/${encodeURIComponent(mbid)}/candidates${query ? `?${query}` : ""}`,
     { method: "POST" },
   );
 }
@@ -77,7 +95,12 @@ export function searchCandidate(body: {
   return request<{ candidates: Candidate[] }>("/api/candidates/search", send("POST", body));
 }
 
-export function createJob(body: { release_mbid: string; tracks: JobTrack[] }) {
+export function createJob(body: {
+  release_mbid: string;
+  tracks: JobTrack[];
+  release_title?: string;
+  release_artist?: string;
+}) {
   return request<{ id: string; warnings: string[] }>("/api/jobs", send("POST", body));
 }
 
@@ -96,7 +119,7 @@ export function library(query = "") {
 }
 
 export function settings() {
-  return request("/api/settings");
+  return request<Settings>("/api/settings");
 }
 
 export function saveSettings(body: unknown) {

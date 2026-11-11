@@ -1,4 +1,4 @@
-import { Link, Route, Routes } from "react-router-dom";
+import { NavLink, Route, Routes } from "react-router-dom";
 import { JobsPage } from "./pages/JobsPage";
 import { LibraryPage } from "./pages/LibraryPage";
 import { ReviewPage } from "./pages/ReviewPage";
@@ -9,12 +9,12 @@ export function App() {
   return (
     <>
       <header>
-        <img src="/Deejay.png" alt="DeeJay" />
+        <img className="mark" src="/Deejay.png" alt="DeeJay" />
         <nav>
-          <Link to="/">Buscar</Link>
-          <Link to="/library">Biblioteca</Link>
-          <Link to="/jobs">Processos</Link>
-          <Link to="/settings">Ajustes</Link>
+          <NavLink to="/" end>Buscar</NavLink>
+          <NavLink to="/library">Biblioteca</NavLink>
+          <NavLink to="/jobs">Processos</NavLink>
+          <NavLink to="/settings">Ajustes</NavLink>
         </nav>
       </header>
       <main>

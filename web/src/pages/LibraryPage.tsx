@@ -32,23 +32,31 @@ export function LibraryPage() {
   return (
     <>
       <h1>Biblioteca</h1>
-      <form onSubmit={onSubmit}>
+      <form className="searchbar" onSubmit={onSubmit}>
         <label>
           Busca
           <input value={query} onChange={(event) => setQuery(event.target.value)} />
         </label>
         <button type="submit">Buscar</button>
       </form>
-      {error && <p role="alert">{error}</p>}
-      <ul>
-        {items.map((item, index) => (
-          <li key={`${item.path}-${index}`}>
-            <span>{item.artist}</span>
-            <span>{item.album}</span>
-            <span>{item.title}</span>
+      {error && <p className="alert" role="alert">{error}</p>}
+      {items.length === 0 && !error ? <p className="empty">Nenhuma faixa na coletânea.</p> : null}
+      {items.length > 0 && (
+        <ul className="catalog">
+          <li className="catalog-head">
+            <span>Artista</span>
+            <span>Álbum</span>
+            <span>Faixa</span>
           </li>
-        ))}
-      </ul>
+          {items.map((item, index) => (
+            <li key={`${item.path}-${index}`}>
+              <span className="artist">{item.artist}</span>
+              <span className="album">{item.album}</span>
+              <span>{item.title}</span>
+            </li>
+          ))}
+        </ul>
+      )}
     </>
   );
 }

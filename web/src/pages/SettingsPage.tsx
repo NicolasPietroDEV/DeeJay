@@ -3,6 +3,13 @@ import * as api from "../api";
 
 const PLUGINS = ["fetchart", "embedart", "lyrics", "lastgenre", "ftintitle"];
 const ACTIONS = ["skip", "keep", "remove", "merge", "upgrade"];
+const ACTION_LABEL: Record<string, string> = {
+  skip: "Pular (padrão)",
+  keep: "Manter os dois",
+  remove: "Substituir pelo novo",
+  merge: "Mesclar",
+  upgrade: "Trocar se for melhor",
+};
 
 type SettingsForm = {
   music_dir: string;
@@ -15,13 +22,15 @@ type SettingsForm = {
   strong_rec_thresh: string;
   medium_rec_thresh: string;
   plugins: string[];
+  search_concurrency: number;
 };
 
 function readSettings(data: unknown): SettingsForm {
-  const raw = (data ?? {}) as Partial<Omit<SettingsForm, "strong_rec_thresh" | "medium_rec_thresh" | "plugins">> & {
+  const raw = (data ?? {}) as Partial<Omit<SettingsForm, "strong_rec_thresh" | "medium_rec_thresh" | "plugins" | "search_concurrency">> & {
     strong_rec_thresh?: number | string;
     medium_rec_thresh?: number | string;
     plugins?: unknown;
+    search_concurrency?: number | string;
   };
   const paths = raw.paths ?? { default: "", singleton: "", comp: "" };
   return {
@@ -39,6 +48,7 @@ function readSettings(data: unknown): SettingsForm {
     strong_rec_thresh: raw.strong_rec_thresh == null ? "" : String(raw.strong_rec_thresh),
     medium_rec_thresh: raw.medium_rec_thresh == null ? "" : String(raw.medium_rec_thresh),
     plugins: Array.isArray(raw.plugins) ? raw.plugins.filter((item): item is string => typeof item === "string") : [],
+    search_concurrency: api.searchConcurrency(raw.search_concurrency),
   };
 }
 
@@ -117,71 +127,86 @@ export function SettingsPage() {
   return (
     <>
       <h1>Ajustes</h1>
-      {error && <p role="alert">{error}</p>}
+      {error && <p className="alert" role="alert">{error}</p>}
       {form && (
-        <form onSubmit={(event) => void saveForm(event)}>
-          <label>
+        <form className="settings" onSubmit={(event) => void saveForm(event)}>
+          <label className="field wide">
             MUSIC_DIR
             <input value={form.music_dir} disabled />
           </label>
-          <label>
+          <label className="field wide">
             Modelo de álbum
             <input
               value={form.paths.default}
               onChange={(event) => patch({ paths: { ...form.paths, default: event.target.value } })}
             />
           </label>
-          <label>
+          <label className="field">
             Modelo de faixa avulsa
             <input
               value={form.paths.singleton}
               onChange={(event) => patch({ paths: { ...form.paths, singleton: event.target.value } })}
             />
           </label>
-          <label>
+          <label className="field">
             Modelo de coletânea
             <input
               value={form.paths.comp}
               onChange={(event) => patch({ paths: { ...form.paths, comp: event.target.value } })}
             />
           </label>
-          <label>
+          <label className="field">
             Ação de duplicata
             <select
               value={form.duplicate_action}
               onChange={(event) => patch({ duplicate_action: event.target.value })}
             >
-              {actions.map((action) => <option key={action} value={action}>{action}</option>)}
+              {actions.map((action) => <option key={action} value={action}>{ACTION_LABEL[action] ?? action}</option>)}
             </select>
+            <span className="hint">O que fazer quando a faixa já existe.</span>
           </label>
-          <label>
+          <label className="field">
+            Proxy do yt-dlp
             <input
-              type="checkbox"
-              checked={form.write}
-              onChange={(event) => patch({ write: event.target.checked })}
+              value={form.ytdlp_proxy}
+              onChange={(event) => patch({ ytdlp_proxy: event.target.value })}
             />
-            Gravar tags nos arquivos novos
+            <span className="hint">Endereço do proxy. Vazio usa a conexão direta.</span>
           </label>
-          <label>
-            Limiar forte
-            <input
-              inputMode="decimal"
-              value={form.strong_rec_thresh}
-              onChange={(event) => patch({ strong_rec_thresh: event.target.value })}
-            />
+          <label className="field">
+            Buscas simultâneas no YouTube Music
+            <select
+              value={form.search_concurrency}
+              onChange={(event) => patch({ search_concurrency: Number(event.target.value) })}
+            >
+              <option value={1}>1 (uma por vez)</option>
+              <option value={2}>2</option>
+            </select>
+            <span className="hint">Quantas faixas o DeeJay procura ao mesmo tempo ao abrir um álbum. Mais rápido com 2, mais leve com 1.</span>
           </label>
-          <label>
-            Limiar médio
-            <input
-              inputMode="decimal"
-              value={form.medium_rec_thresh}
-              onChange={(event) => patch({ medium_rec_thresh: event.target.value })}
-            />
-          </label>
-          <fieldset>
+          <div className="pair wide">
+            <label className="field">
+              Limiar forte
+              <input
+                inputMode="decimal"
+                value={form.strong_rec_thresh}
+                onChange={(event) => patch({ strong_rec_thresh: event.target.value })}
+              />
+            </label>
+            <label className="field">
+              Limiar médio
+              <input
+                inputMode="decimal"
+                value={form.medium_rec_thresh}
+                onChange={(event) => patch({ medium_rec_thresh: event.target.value })}
+              />
+            </label>
+            <p className="hint">Quão parecida uma faixa precisa ser para contar como duplicata.</p>
+          </div>
+          <fieldset className="plugins wide">
             <legend>Plugins</legend>
             {PLUGINS.map((name) => (
-              <label key={name}>
+              <label className="check" key={name}>
                 <input
                   type="checkbox"
                   checked={form.plugins.includes(name)}
@@ -191,35 +216,38 @@ export function SettingsPage() {
               </label>
             ))}
           </fieldset>
-          <label>
-            <input
-              type="checkbox"
-              checked={form.prefer_albums}
-              onChange={(event) => patch({ prefer_albums: event.target.checked })}
-            />
-            Preferir álbuns
-          </label>
-          <label>
-            <input
-              type="checkbox"
-              checked={form.ban_compilations}
-              onChange={(event) => patch({ ban_compilations: event.target.checked })}
-            />
-            Ocultar coletâneas
-          </label>
-          <label>
-            Proxy do yt-dlp
-            <input
-              value={form.ytdlp_proxy}
-              onChange={(event) => patch({ ytdlp_proxy: event.target.value })}
-            />
-          </label>
+          <div className="checks wide">
+            <label className="check">
+              <input
+                type="checkbox"
+                checked={form.write}
+                onChange={(event) => patch({ write: event.target.checked })}
+              />
+              Gravar tags nos arquivos novos
+            </label>
+            <label className="check">
+              <input
+                type="checkbox"
+                checked={form.prefer_albums}
+                onChange={(event) => patch({ prefer_albums: event.target.checked })}
+              />
+              Preferir álbuns
+            </label>
+            <label className="check">
+              <input
+                type="checkbox"
+                checked={form.ban_compilations}
+                onChange={(event) => patch({ ban_compilations: event.target.checked })}
+              />
+              Ocultar coletâneas
+            </label>
+          </div>
           <button type="submit">Gravar ajustes</button>
         </form>
       )}
       {yaml !== null && (
-        <form onSubmit={(event) => void saveYaml(event)}>
-          <label>
+        <form className="yaml" onSubmit={(event) => void saveYaml(event)}>
+          <label className="field">
             config.yaml
             <textarea rows={16} spellCheck={false} value={yaml} onChange={(event) => setYaml(event.target.value)} />
           </label>
