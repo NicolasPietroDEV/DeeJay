@@ -38,7 +38,18 @@ def default_deejay_text() -> str:
     return """ytdlp_proxy: ""
 prefer_albums: true
 ban_compilations: false
+search_concurrency: 1
 """
+
+
+def checked_search_concurrency(value) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError("Buscas simultâneas deve ser 1 ou 2.")
+    if value < 1:
+        return 1
+    if value > 2:
+        return 2
+    return value
 
 
 def ensure_config_files(music: Path, beets: Path) -> None:
@@ -53,10 +64,15 @@ def ensure_config_files(music: Path, beets: Path) -> None:
 
 def load_deejay(beets: Path) -> DeejaySettings:
     data = yaml.safe_load((beets / "deejay.yaml").read_text()) or {}
+    try:
+        concurrency = checked_search_concurrency(data.get("search_concurrency", 1))
+    except ValueError:
+        concurrency = 1
     return DeejaySettings(
         ytdlp_proxy=str(data.get("ytdlp_proxy") or ""),
         prefer_albums=bool(data.get("prefer_albums", True)),
         ban_compilations=bool(data.get("ban_compilations", False)),
+        search_concurrency=concurrency,
     )
 
 
@@ -65,6 +81,7 @@ def save_deejay(beets: Path, settings: DeejaySettings) -> None:
         "ytdlp_proxy": settings.ytdlp_proxy,
         "prefer_albums": settings.prefer_albums,
         "ban_compilations": settings.ban_compilations,
+        "search_concurrency": checked_search_concurrency(settings.search_concurrency),
     }
     (beets / "deejay.yaml").write_text(yaml.safe_dump(payload, sort_keys=False))
 

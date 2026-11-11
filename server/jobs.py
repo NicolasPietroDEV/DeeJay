@@ -30,6 +30,30 @@ def _write_nothing(path, tags) -> None:
     return None
 
 
+def _captured_text(run_command, local_name: str, attr: str) -> str:
+    owner = getattr(run_command, "__self__", None)
+    source = owner if owner is not None else run_command
+    local = getattr(source, local_name, None)
+    if local is not None:
+        text = getattr(local, "text", None)
+        if isinstance(text, str):
+            return text
+    for carrier in (source, run_command):
+        value = getattr(carrier, attr, None)
+        if isinstance(value, str):
+            return value
+    return ""
+
+
+def _stderr_text(run_command) -> str:
+    return _captured_text(run_command, "_stderr", "last_stderr")
+
+
+def _download_error(run_command) -> str:
+    lines = [line.strip() for line in _stderr_text(run_command).splitlines() if line.strip()]
+    return (lines[-1] if lines else "")[:200]
+
+
 class JobStore:
     def __init__(self, path: Path):
         self.path = path
@@ -58,12 +82,14 @@ class JobStore:
             jobs = [job if item["id"] == job["id"] else item for item in self._all()]
             self._save(jobs)
 
-    def create_job(self, release_mbid: str, tracks: list[dict]) -> dict:
+    def create_job(self, release_mbid: str, tracks: list[dict], title: str = "", artist: str = "") -> dict:
         with self._lock:
             jobs = self._all()
             job = {
                 "id": f"job-{len(jobs) + 1}",
                 "release_mbid": release_mbid,
+                "title": title or "",
+                "artist": artist or "",
                 "status": "queued",
                 "tracks": [
                     {**track, "state": "queued" if track.get("selected") and track.get("url") else "skipped"}
@@ -100,7 +126,11 @@ class JobStore:
                 continue
             output = folder / f"{track['recording_id']}.%(ext)s"
             code = run_command(yt_download_args(track["url"], output, proxy))
-            track["state"] = "failed" if code else "downloaded"
+            if code:
+                track["state"] = "failed"
+                track["error"] = _download_error(run_command)
+            else:
+                track["state"] = "downloaded"
             failed = failed or code != 0
             succeeded = succeeded or code == 0
             if code == 0:
@@ -111,6 +141,9 @@ class JobStore:
         job["had_failure"] = failed
         if not succeeded:
             job["status"] = "failed"
+            errors = [item["error"] for item in job["tracks"] if item.get("error")]
+            if errors:
+                job["log"] = "\n".join(errors)
             self._replace(job)
             return
         if duplicate_action in DESTRUCTIVE and existing_paths:

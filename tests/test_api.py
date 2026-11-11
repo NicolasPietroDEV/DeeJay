@@ -423,6 +423,60 @@ def test_get_settings_rejects_unreadable_config(monkeypatch, tmp_path):
     assert (beets / "config.yaml").read_text() == broken
 
 
+def test_settings_search_concurrency_get_put_and_reject_string(monkeypatch, tmp_path):
+    _env(monkeypatch, tmp_path)
+    monkeypatch.setattr("server.app.shutil.which", lambda name: "/usr/bin/tool")
+    beets = tmp_path / "beets"
+    beets.mkdir()
+    deejay = 'ytdlp_proxy: ""\nprefer_albums: true\nban_compilations: false\n'
+    (beets / "deejay.yaml").write_text(deejay)
+    (beets / "config.yaml").write_text("import:\n  duplicate_action: skip\n")
+    from server.settings_store import load_beets_text, load_deejay, save_beets_text, save_deejay
+
+    class Deps:
+        def settings(self):
+            return load_deejay(beets)
+
+        def save_settings(self, settings):
+            save_deejay(beets, settings)
+
+        def beets_text(self):
+            return load_beets_text(beets)
+
+        def save_beets_text(self, text):
+            save_beets_text(beets, text)
+
+    client = TestClient(create_app(Deps()))
+    got = client.get("/api/settings")
+    assert got.status_code == 200
+    assert got.json()["search_concurrency"] == 1
+    assert got.json()["ytdlp_proxy"] == ""
+    assert got.json()["prefer_albums"] is True
+    assert got.json()["ban_compilations"] is False
+    assert (beets / "deejay.yaml").read_text() == deejay
+
+    updated = client.put("/api/settings", json={"search_concurrency": 2, "ytdlp_proxy": "http://proxy:1"})
+    assert updated.status_code == 200
+    assert updated.json()["search_concurrency"] == 2
+    assert updated.json()["ytdlp_proxy"] == "http://proxy:1"
+    kept = client.put("/api/settings", json={"prefer_albums": False})
+    assert kept.status_code == 200
+    assert kept.json()["search_concurrency"] == 2
+    assert kept.json()["prefer_albums"] is False
+    low = client.put("/api/settings", json={"search_concurrency": 0})
+    assert low.status_code == 200
+    assert low.json()["search_concurrency"] == 1
+    high = client.put("/api/settings", json={"search_concurrency": 9})
+    assert high.status_code == 200
+    assert high.json()["search_concurrency"] == 2
+    before_reject = (beets / "deejay.yaml").read_text()
+    rejected = client.put("/api/settings", json={"search_concurrency": "dois"})
+    assert rejected.status_code == 400
+    assert rejected.json()["detail"] == "Buscas simultâneas deve ser 1 ou 2."
+    assert (beets / "deejay.yaml").read_text() == before_reject
+    assert load_deejay(beets).search_concurrency == 2
+
+
 def test_unreadable_config_fails_job_without_commands(monkeypatch, tmp_path):
     _env(monkeypatch, tmp_path)
     monkeypatch.setattr("server.app.shutil.which", lambda name: "/usr/bin/tool")
@@ -704,6 +758,60 @@ def test_candidates_can_limit_to_recording_ids(monkeypatch, tmp_path):
     assert searched == ["b"]
 
 
+def test_job_api_stores_release_names_and_download_error(monkeypatch, tmp_path):
+    _env(monkeypatch, tmp_path)
+    monkeypatch.setattr("server.app.shutil.which", lambda name: "/usr/bin/tool")
+
+    class Deps:
+        def run_command(self, args):
+            if args and args[0] == "yt-dlp":
+                self.last_stderr = "WARNING: retrying\nERROR: HTTP Error 403: Forbidden\n"
+                return 1
+            return 0
+
+        def settings(self):
+            return DeejaySettings("", True, False)
+
+        def beets_text(self):
+            return "import:\n  duplicate_action: skip\n"
+
+        def library_lines(self):
+            return []
+
+        def catalog_done(self):
+            return True
+
+    client = TestClient(create_app(Deps()))
+    created = client.post("/api/jobs", json={
+        "release_mbid": "rel",
+        "release_title": "OK Computer",
+        "release_artist": "Radiohead",
+        "tracks": [{
+            "recording_id": "a",
+            "title": "A",
+            "url": "https://music.youtube.com/watch?v=a",
+            "selected": True,
+        }],
+    })
+    assert created.status_code == 200
+    job_id = created.json()["id"]
+    deadline = time.time() + 2
+    job = {}
+    while time.time() < deadline:
+        job = client.get(f"/api/jobs/{job_id}").json()
+        if job.get("status") == "failed":
+            break
+        time.sleep(0.02)
+    listed = client.get("/api/jobs").json()
+    assert job["status"] == "failed"
+    assert job["title"] == "OK Computer"
+    assert job["artist"] == "Radiohead"
+    assert job["tracks"][0]["error"] == "ERROR: HTTP Error 403: Forbidden"
+    assert "ERROR: HTTP Error 403: Forbidden" in job["log"]
+    assert listed[0]["title"] == "OK Computer"
+    assert listed[0]["artist"] == "Radiohead"
+
+
 def test_release_json_hides_status_and_date():
     from server.app import _release_json
 
@@ -716,3 +824,26 @@ def test_release_json_hides_status_and_date():
     assert "status" not in payload
     assert "date" not in payload
 
+
+def test_deps_stderr_reaches_a_failed_track(monkeypatch, tmp_path):
+    _env(monkeypatch, tmp_path)
+
+    def fake_run(args, env=None):
+        return _completed(1, err="WARNING: ignore\nERROR: HTTP Error 403: Forbidden\n")
+
+    monkeypatch.setattr("server.app._run", fake_run)
+    from server.app import Deps
+    from server.jobs import JobStore
+
+    store = JobStore(tmp_path / "jobs.json")
+    job = store.create_job("rel", [{
+        "recording_id": "a",
+        "title": "A",
+        "url": "https://music.youtube.com/watch?v=a",
+        "selected": True,
+    }])
+    store.run_job(job["id"], Deps().run_command, [], "skip", "import:\n  duplicate_action: skip\n")
+    saved = store.get(job["id"])
+    assert saved["status"] == "failed"
+    assert saved["tracks"][0]["error"] == "ERROR: HTTP Error 403: Forbidden"
+    assert saved["log"] == "ERROR: HTTP Error 403: Forbidden"

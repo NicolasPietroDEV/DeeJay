@@ -347,3 +347,27 @@ def test_concurrent_create_job_keeps_distinct_ids(tmp_path):
     jobs = store.list_jobs()
     assert len(jobs) == count
     assert len({job["id"] for job in jobs}) == count
+
+
+def test_create_job_defaults_blank_release_names(tmp_path):
+    job = JobStore(tmp_path / "jobs.json").create_job("rel", [])
+    assert job["title"] == ""
+    assert job["artist"] == ""
+
+
+def test_failed_track_stores_stderr_line_and_all_failed_log(tmp_path):
+    store = JobStore(tmp_path / "jobs.json")
+    job = store.create_job("rel", [_track("a")], title="OK Computer", artist="Radiohead")
+    line = "X" * 250
+
+    def run_command(args):
+        run_command.last_stderr = f"WARNING: retrying\n{line}\n"
+        return 1
+
+    store.run_job(job["id"], run_command, [], "skip", _SKIP)
+    saved = store.get(job["id"])
+    assert saved["title"] == "OK Computer"
+    assert saved["artist"] == "Radiohead"
+    assert saved["status"] == "failed"
+    assert saved["tracks"][0]["error"] == "X" * 200
+    assert saved["log"] == "X" * 200

@@ -24,6 +24,7 @@ def test_creates_defaults_once(tmp_path: Path):
     assert "ytdlp_proxy:" in deejay
     assert "prefer_albums: true" in deejay
     assert "ban_compilations: false" in deejay
+    assert "search_concurrency: 1" in deejay
     (beets / "config.yaml").write_text("directory: keep-me\n")
     (beets / "deejay.yaml").write_text("sentinel: keep-deejay\n")
     ensure_config_files(music, beets)
@@ -87,6 +88,34 @@ def test_form_changes_only_its_keys(tmp_path: Path):
     assert kept["match"]["strong_rec_thresh"] == original["match"]["strong_rec_thresh"]
     assert kept["match"]["medium_rec_thresh"] == original["match"]["medium_rec_thresh"]
     assert "preferred" in kept["match"]
+
+
+def test_search_concurrency_defaults_clamps_and_round_trips(tmp_path: Path):
+    beets = tmp_path / "beets"
+    beets.mkdir()
+    original = 'ytdlp_proxy: "keep"\nprefer_albums: false\nban_compilations: true\n'
+    (beets / "deejay.yaml").write_text(original)
+    loaded = load_deejay(beets)
+    assert loaded.search_concurrency == 1
+    assert loaded.ytdlp_proxy == "keep"
+    assert loaded.prefer_albums is False
+    assert loaded.ban_compilations is True
+    assert (beets / "deejay.yaml").read_text() == original
+
+    (beets / "deejay.yaml").write_text("search_concurrency: 0\n")
+    assert load_deejay(beets).search_concurrency == 1
+    (beets / "deejay.yaml").write_text("search_concurrency: 9\n")
+    assert load_deejay(beets).search_concurrency == 2
+    (beets / "deejay.yaml").write_text("search_concurrency: nope\n")
+    assert load_deejay(beets).search_concurrency == 1
+
+    save_deejay(beets, DeejaySettings("http://proxy:1", False, True, 9))
+    saved = load_deejay(beets)
+    assert saved == DeejaySettings("http://proxy:1", False, True, 2)
+    assert "search_concurrency: 2" in (beets / "deejay.yaml").read_text()
+    save_deejay(beets, DeejaySettings("http://proxy:1", False, True, 0))
+    assert load_deejay(beets).search_concurrency == 1
+    assert "search_concurrency: 1" in (beets / "deejay.yaml").read_text()
 
 
 def test_invalid_beets_yaml_keeps_previous(tmp_path: Path):

@@ -23,6 +23,7 @@ from server.musicbrainz import release_detail, search_releases
 from server.paths import beets_dir, ensure_directories, music_dir
 from server.settings_store import (
     apply_form,
+    checked_search_concurrency,
     ensure_config_files,
     load_beets_text,
     load_deejay,
@@ -212,6 +213,8 @@ class _Spa(StaticFiles):
 class Deps:
     def __init__(self):
         self.beets = beets_dir()
+        self._stderr = threading.local()
+        self._stdout = threading.local()
 
     def search(self, query, artist="", track="", album=""):
         releases, hidden = search_releases(
@@ -302,7 +305,10 @@ class Deps:
         save_beets_text(self.beets, text)
 
     def run_command(self, args):
-        return _run(args).returncode
+        completed = _run(args)
+        self._stderr.text = completed.stderr or ""
+        self._stdout.text = completed.stdout or ""
+        return completed.returncode
 
     def catalog_done(self):
         return (self.beets / "catalog.done").is_file()
@@ -347,6 +353,7 @@ def create_app(deps=None) -> FastAPI:
             "ytdlp_proxy": saved.ytdlp_proxy,
             "prefer_albums": saved.prefer_albums,
             "ban_compilations": saved.ban_compilations,
+            "search_concurrency": saved.search_concurrency,
             "paths": {
                 "default": paths.get("default") or "",
                 "singleton": paths.get("singleton") or "",
@@ -489,7 +496,12 @@ def create_app(deps=None) -> FastAPI:
         tracks = body.get("tracks") or []
         warnings = store.warnings(deps.catalog_done())
         with ids:
-            job = store.create_job(body.get("release_mbid") or "", tracks)
+            job = store.create_job(
+                body.get("release_mbid") or "",
+                tracks,
+                str(body.get("release_title") or ""),
+                str(body.get("release_artist") or ""),
+            )
         start_job(job["id"], tracks)
         return {"id": job["id"], "warnings": warnings}
 
@@ -552,10 +564,18 @@ def create_app(deps=None) -> FastAPI:
         except ValueError:
             return _editor_error()
         current = deps.settings()
+        if "search_concurrency" in body:
+            try:
+                concurrency = checked_search_concurrency(body["search_concurrency"])
+            except ValueError as exc:
+                return JSONResponse(status_code=400, content={"error": "invalid", "detail": str(exc)})
+        else:
+            concurrency = current.search_concurrency
         deps.save_settings(DeejaySettings(
             ytdlp_proxy=str(body.get("ytdlp_proxy", current.ytdlp_proxy)),
             prefer_albums=bool(body.get("prefer_albums", current.prefer_albums)),
             ban_compilations=bool(body.get("ban_compilations", current.ban_compilations)),
+            search_concurrency=concurrency,
         ))
         deps.save_beets_text(updated)
         return settings_payload()

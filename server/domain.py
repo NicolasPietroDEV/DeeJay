@@ -6,6 +6,7 @@ class DeejaySettings:
     ytdlp_proxy: str
     prefer_albums: bool
     ban_compilations: bool
+    search_concurrency: int = 1
 
 
 @dataclass(frozen=True)
