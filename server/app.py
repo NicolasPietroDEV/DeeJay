@@ -9,7 +9,7 @@ from pathlib import Path
 import httpx
 import yaml
 from mutagen import File as MutagenFile
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -19,7 +19,7 @@ from server.confidence import confidence
 from server.domain import Candidate, DeejaySettings, Release, Track
 from server.jobs import JobStore
 from server.library_index import adapt_track_lines, already_in_library, mark_cataloged
-from server.musicbrainz import release_detail, release_tracks, search_releases
+from server.musicbrainz import release_detail, search_releases
 from server.paths import beets_dir, ensure_directories, music_dir
 from server.settings_store import (
     apply_form,
@@ -213,12 +213,14 @@ class Deps:
     def __init__(self):
         self.beets = beets_dir()
 
-    def search(self, query):
-        releases, hidden = search_releases(query, _mb_get, self.settings())
+    def search(self, query, artist="", track="", album=""):
+        releases, hidden = search_releases(
+            query, _mb_get, self.settings(), artist=artist, track=track, album=album,
+        )
         return mark_cataloged(releases, self.album_ids()), hidden
 
     def tracks(self, mbid):
-        return release_tracks(mbid, _mb_get)
+        return self.release(mbid)[1]
 
     def release(self, mbid):
         return release_detail(mbid, _mb_get)
@@ -416,9 +418,9 @@ def create_app(deps=None) -> FastAPI:
         return {"ok": True}
 
     @app.get("/api/search")
-    def search(q: str = ""):
+    def search(q: str = "", artist: str = "", track: str = "", album: str = ""):
         try:
-            releases, hidden = deps.search(q)
+            releases, hidden = deps.search(q, artist, track, album)
         except Exception as exc:
             return JSONResponse(status_code=502, content={"error": str(exc)})
         return {
@@ -429,25 +431,40 @@ def create_app(deps=None) -> FastAPI:
     @app.get("/api/releases/{mbid}")
     def get_release(mbid: str):
         lines = mark_lines()
-        return {"tracks": [
-            {
-                "recording_id": track.recording_id,
-                "position": track.position,
-                "title": track.title,
-                "artist": track.artist,
-                "length_seconds": track.length_seconds,
-                "already_in_library": already_in_library(
-                    lines, track.recording_id, track.artist, track.title,
-                ),
-            }
-            for track in deps.tracks(mbid)
-        ]}
+        lookup = getattr(deps, "release", None)
+        if lookup is not None:
+            header, found = lookup(mbid)
+        else:
+            header, found = {"title": "", "artist": "", "date": ""}, deps.tracks(mbid)
+        return {
+            "release": {
+                "title": header.get("title") or "",
+                "artist": header.get("artist") or "",
+                "date": header.get("date") or "",
+            },
+            "tracks": [
+                {
+                    "recording_id": track.recording_id,
+                    "position": track.position,
+                    "title": track.title,
+                    "artist": track.artist,
+                    "length_seconds": track.length_seconds,
+                    "already_in_library": already_in_library(
+                        lines, track.recording_id, track.artist, track.title,
+                    ),
+                }
+                for track in found
+            ],
+        }
 
     @app.post("/api/releases/{mbid}/candidates")
-    def release_candidates(mbid: str):
+    def release_candidates(mbid: str, recording_id: list[str] | None = Query(default=None)):
+        wanted = set(recording_id or [])
         proxy = deps.settings().ytdlp_proxy
         grouped = []
         for track in deps.tracks(mbid):
+            if wanted and track.recording_id not in wanted:
+                continue
             found = list(deps.candidates(track, f"{track.artist} {track.title}".strip(), proxy))[:5]
             grouped.append({
                 "recording_id": track.recording_id,

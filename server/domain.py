@@ -19,6 +19,8 @@ class Release:
     track_count: int
     matched_track: str | None = None
     already_cataloged: bool = False
+    status: str = ""
+    date: str = ""
 
 
 @dataclass(frozen=True)

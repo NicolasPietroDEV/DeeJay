@@ -25,7 +25,7 @@ def test_search_reports_ban_and_second_job_warns(monkeypatch, tmp_path):
     hold = threading.Event()  # stays unset so the first job remains active
 
     class Deps:
-        def search(self, query):
+        def search(self, query, artist="", track="", album=""):
             return [], True
 
         def tracks(self, mbid):
@@ -599,4 +599,120 @@ def test_candidates_use_artists_and_duration_and_drop_repeat_ids(monkeypatch, tm
     assert by_id["good"].confidence != 71
     assert by_id["good"].confidence > by_id["wrong-artist"].confidence
     assert by_id["good"].confidence > by_id["wrong-length"].confidence
+
+
+def test_release_header_comes_from_one_lookup(monkeypatch, tmp_path):
+    _env(monkeypatch, tmp_path)
+    monkeypatch.setattr("server.app.shutil.which", lambda name: "/usr/bin/tool")
+    calls = []
+
+    class Deps:
+        def release(self, mbid):
+            calls.append(mbid)
+            return {"title": "OK Computer", "artist": "Radiohead", "date": "1997-05-21"}, [
+                Track("rec-1", 2, "Paranoid Android", "Radiohead", 383),
+            ]
+
+        def tracks(self, mbid):
+            calls.append("tracks")
+            return [Track("other", 1, "Nope", "Nope", 1)]
+
+        def library_lines(self):
+            return []
+
+    client = TestClient(create_app(Deps()))
+    response = client.get("/api/releases/rel-1")
+    body = response.json()
+    assert body["release"] == {"title": "OK Computer", "artist": "Radiohead", "date": "1997-05-21"}
+    assert [track["recording_id"] for track in body["tracks"]] == ["rec-1"]
+    assert calls == ["rel-1"]
+
+
+def test_release_without_lookup_returns_an_empty_header(monkeypatch, tmp_path):
+    _env(monkeypatch, tmp_path)
+    monkeypatch.setattr("server.app.shutil.which", lambda name: "/usr/bin/tool")
+
+    class Deps:
+        def tracks(self, mbid):
+            return [Track("rec", 1, "A", "Artist", 1)]
+
+        def library_lines(self):
+            return []
+
+    client = TestClient(create_app(Deps()))
+    body = client.get("/api/releases/rel").json()
+    assert body["release"] == {"title": "", "artist": "", "date": ""}
+    assert body["tracks"][0]["title"] == "A"
+
+
+def test_get_release_fetches_musicbrainz_once(monkeypatch, tmp_path):
+    _env(monkeypatch, tmp_path)
+    monkeypatch.setattr("server.app.shutil.which", lambda name: "/usr/bin/tool")
+    monkeypatch.setattr("server.app.subprocess.run", lambda *args, **kwargs: _completed(0))
+    monkeypatch.setattr("server.musicbrainz._LAST", 0.0)
+    calls = []
+
+    def fake_get(url, params):
+        calls.append(url)
+        return {
+            "title": "OK Computer",
+            "date": "1997-05-21",
+            "artist-credit": [{"name": "Radiohead"}],
+            "media": [{"tracks": [{
+                "position": 1,
+                "title": "Airbag",
+                "recording": {"id": "rec-1", "length": 1000},
+                "artist-credit": [{"name": "Radiohead"}],
+            }]}],
+        }
+
+    monkeypatch.setattr("server.app._mb_get", fake_get)
+    client = TestClient(create_app())
+    body = client.get("/api/releases/rel-1").json()
+    assert calls == ["https://musicbrainz.org/ws/2/release/rel-1"]
+    assert body["release"] == {"title": "OK Computer", "artist": "Radiohead", "date": "1997-05-21"}
+    assert body["tracks"][0]["recording_id"] == "rec-1"
+    assert body["tracks"][0]["length_seconds"] == 1
+
+
+def test_candidates_can_limit_to_recording_ids(monkeypatch, tmp_path):
+    _env(monkeypatch, tmp_path)
+    monkeypatch.setattr("server.app.shutil.which", lambda name: "/usr/bin/tool")
+    searched = []
+
+    class Deps:
+        def tracks(self, mbid):
+            return [
+                Track("a", 1, "Airbag", "Radiohead", 1),
+                Track("b", 2, "Paranoid Android", "Radiohead", 2),
+            ]
+
+        def candidates(self, track, query, proxy):
+            searched.append(track.recording_id)
+            return []
+
+        def settings(self):
+            return DeejaySettings("", True, False)
+
+    client = TestClient(create_app(Deps()))
+    everything = client.post("/api/releases/rel/candidates")
+    assert [item["recording_id"] for item in everything.json()["tracks"]] == ["a", "b"]
+    assert searched == ["a", "b"]
+    searched.clear()
+    filtered = client.post("/api/releases/rel/candidates", params=[("recording_id", "b")])
+    assert [item["recording_id"] for item in filtered.json()["tracks"]] == ["b"]
+    assert searched == ["b"]
+
+
+def test_release_json_hides_status_and_date():
+    from server.app import _release_json
+
+    item = Release(
+        "rel", "Radiohead", "OK Computer", "1997", "album", (), 12,
+        status="Official", date="1997-05-21",
+    )
+    payload = _release_json(item)
+    assert payload["year"] == "1997"
+    assert "status" not in payload
+    assert "date" not in payload
 
