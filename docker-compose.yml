@@ -8,5 +8,5 @@ services:
       BEETSDIR: /data/beets
       INBOX_DIR: /data/inbox
     volumes:
-      - ./music:/music
+      - ${HOME}/Music:/music
       - ./data:/data

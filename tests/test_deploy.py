@@ -17,3 +17,12 @@ def test_published_port_is_4410():
     assert "name: deejay-data" in k8s
     assert "fsGroup: 1000" in k8s
     assert "path: /api/health" in k8s
+
+
+def test_runtime_image_installs_node_and_unpinned_ytdlp():
+    dockerfile = Path("Dockerfile").read_text()
+    runtime = dockerfile.split("FROM python", 1)[1]
+    assert "nodejs" in runtime
+    assert "yt-dlp[default]" in runtime
+    assert "useradd --uid 1000" in runtime
+    assert "4410" in dockerfile

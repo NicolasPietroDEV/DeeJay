@@ -6,11 +6,11 @@ COPY web/ ./
 RUN npm run build
 
 FROM python:3.12-slim
-RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg \
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg nodejs \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt beets yt-dlp
+RUN pip install --no-cache-dir -r requirements.txt beets "yt-dlp[default]"
 COPY server ./server
 COPY --from=web /src/dist ./web/dist
 COPY web/public/Deejay.png ./web/dist/Deejay.png
