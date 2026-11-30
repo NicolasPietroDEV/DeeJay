@@ -1,17 +1,20 @@
+import threading
 import time
 
 from server.domain import DeejaySettings, Release, Track
 from server.listing import order_releases, visible_releases
 
 _LAST = 0.0
+_SLOT = threading.Lock()
 
 
 def _throttle():
     global _LAST
-    wait = 1.0 - (time.monotonic() - _LAST)
-    if wait > 0:
-        time.sleep(wait)
-    _LAST = time.monotonic()
+    with _SLOT:
+        wait = 1.0 - (time.monotonic() - _LAST)
+        if wait > 0:
+            time.sleep(wait)
+        _LAST = time.monotonic()
 
 
 def _label(value: str) -> str:

@@ -70,6 +70,20 @@ test("retries a failed import", () => {
   expect(screen.getByText("Falha")).toBeInTheDocument();
 });
 
+test("retries a single failed track", () => {
+  const onRetryTrack = vi.fn();
+  render(<JobsPage jobs={[{
+    id: "job-5",
+    status: "done_with_failures",
+    tracks: [
+      { recording_id: "r1", title: "A", state: "downloaded" },
+      { recording_id: "r2", title: "C", state: "failed", error: "formato recusado" },
+    ],
+  }]} onConfirm={() => {}} onSkip={() => {}} onRetry={() => {}} onRetryTrack={onRetryTrack} />);
+  fireEvent.click(screen.getByRole("button", { name: "Baixar de novo" }));
+  expect(onRetryTrack).toHaveBeenCalledWith("job-5", "r2");
+});
+
 test("shows warnings from the router above an empty list", async () => {
   vi.stubGlobal("fetch", vi.fn(async () => json([])));
   render(

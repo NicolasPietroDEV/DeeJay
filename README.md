@@ -31,7 +31,7 @@ flowchart LR
   org --> lib["Biblioteca Jellyfin"]
 ```
 
-1. Buscar por artista, música ou álbum.
+1. Buscar por artista, música ou álbum em um campo só.
 2. Revisar as faixas e a confiança de cada candidato.
 3. Baixar o áudio escolhido.
 4. Importar do inbox para a biblioteca.
@@ -39,13 +39,13 @@ flowchart LR
 
 ## Funcionalidades
 
-- Busca por artista, música e álbum no MusicBrainz. As edições que casam aparecem juntas, em cards.
-- **Baixar só esta faixa**, direto do card, ou o álbum inteiro pela revisão.
+- Um campo de busca livre para artista, álbum ou música. As edições que casam aparecem juntas, em cards, com capa do Cover Art Archive.
+- **Baixar só esta faixa**, direto do card, ou o álbum inteiro pela revisão. Faixas que falharam podem ser baixadas de novo uma a uma em Processos.
 - Revisão com confiança calculada (título, artista e duração), troca de candidato e busca manual.
 - Buscas no YouTube Music (Songs), uma por vez, com limite ajustável de 1 a 2.
-- Processos com acompanhamento: dá para sair da página e voltar.
-- Biblioteca catalogada, com busca por nome.
-- Ajustes: modelos de pasta, ação de duplicata, limiares, plugins, proxy do yt-dlp e o editor do `config.yaml`.
+- Processos com acompanhamento, progresso por faixa e retry individual. Dá para sair da página e voltar.
+- Biblioteca lida direto da pasta `MUSIC_DIR`, agrupada por álbum, com busca por nome. Não depende do `library.db` do beets.
+- Ajustes em seções: formato do áudio, buscas simultâneas, proxy, modelos de pasta, duplicatas, plugins e o editor do `config.yaml`.
 - Tags gravadas com mutagen. A importação é do beets.
 - Confirmação antes de qualquer exclusão (`remove`, `merge` ou `upgrade`).
 
@@ -123,6 +123,7 @@ Na primeira subida, se `config.yaml` ou `deejay.yaml` não existirem, o DeeJay g
 | Gravar tags na importação | `config.yaml`: `import.write` | `yes` |
 | Limiares de recomendação | `config.yaml`: `match.strong_rec_thresh`, `match.medium_rec_thresh` | `0.04` e `0.25` |
 | Plugins | `config.yaml`: `plugins` | `[]` (o formulário oferece `fetchart`, `embedart`, `lyrics`, `lastgenre`, `ftintitle`) |
+| Formato do áudio baixado | `deejay.yaml`: `audio_format` | `original` (sem converter; também `mp3`, `m4a`, `opus`, `flac`, `wav`) |
 | Proxy do yt-dlp | `deejay.yaml`: `ytdlp_proxy` | vazio (conexão direta) |
 | Preferir álbuns na busca | `deejay.yaml`: `prefer_albums` | `true` |
 | Ocultar coletâneas na busca | `deejay.yaml`: `ban_compilations` | `false` |
@@ -145,7 +146,7 @@ python -m pytest -q
 cd web && npm test -- --run
 ```
 
-Nesta árvore: **86** testes pytest e **35** testes Vitest.
+Nesta árvore: **95** testes pytest e **39** testes Vitest.
 
 ## Estrutura do projeto
 
@@ -162,7 +163,7 @@ O desenho completo está em [`docs/superpowers/specs/2026-11-08-deejay-design.md
 
 ## Limites e avisos
 
-- O MusicBrainz recebe no máximo 1 requisição por segundo, com User-Agent `DeeJay/0.1 (homelab music importer)`.
+- O MusicBrainz recebe no máximo 1 requisição por segundo, com User-Agent `DeeJay/0.1 (homelab music importer)`. Respostas 503 (servidor ocupado) são repetidas com espera exponencial e `Retry-After`.
 - No máximo 2 processos yt-dlp ao mesmo tempo, na busca e no download. A importação no beets é uma por vez.
 - Uso pessoal. Respeite os termos do YouTube e os direitos autorais do áudio.
 

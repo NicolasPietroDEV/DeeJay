@@ -8,6 +8,7 @@ export type ReleaseHit = {
   track_count: number;
   matched_track: string | null;
   already_cataloged: boolean;
+  cover_url?: string | null;
 };
 
 export type ReleaseTrack = {
@@ -36,8 +37,33 @@ export type JobTrack = {
   selected: boolean;
 };
 
+export type LibraryItem = {
+  artist: string;
+  album: string;
+  album_artist?: string;
+  title: string;
+  path: string;
+  track?: string;
+  date?: string;
+  album_id?: string;
+  duration?: number | null;
+  cover_url?: string | null;
+};
+
 export type Settings = {
+  music_dir?: string;
+  ytdlp_proxy?: string;
+  prefer_albums?: boolean;
+  ban_compilations?: boolean;
   search_concurrency?: number;
+  audio_format?: string;
+  audio_formats?: string[];
+  paths?: { default: string; singleton: string; comp: string };
+  duplicate_action?: string;
+  write?: boolean;
+  strong_rec_thresh?: number | string | null;
+  medium_rec_thresh?: number | string | null;
+  plugins?: string[];
 };
 
 export function searchConcurrency(value: unknown) {
@@ -61,17 +87,15 @@ function send(method: "POST" | "PUT", payload?: unknown): RequestInit {
   };
 }
 
-export function search(fields: { artist?: string; track?: string; album?: string }) {
+export function search(query: string) {
   const params = new URLSearchParams();
-  if (fields.artist?.trim()) params.set("artist", fields.artist.trim());
-  if (fields.track?.trim()) params.set("track", fields.track.trim());
-  if (fields.album?.trim()) params.set("album", fields.album.trim());
+  if (query.trim()) params.set("q", query.trim());
   return request<{ releases: ReleaseHit[]; hidden_by_ban: boolean }>(`/api/search?${params}`);
 }
 
 export function release(mbid: string) {
   return request<{
-    release?: { title?: string; artist?: string; date?: string };
+    release?: { title?: string; artist?: string; date?: string; cover_url?: string | null };
     tracks: ReleaseTrack[];
   }>(`/api/releases/${encodeURIComponent(mbid)}`);
 }
@@ -112,8 +136,14 @@ export function job(id: string) {
   return request(`/api/jobs/${encodeURIComponent(id)}`);
 }
 
+export function retryTrack(id: string, recordingId: string) {
+  return request(`/api/jobs/${encodeURIComponent(id)}/retry-track`, send("POST", {
+    recording_id: recordingId,
+  }));
+}
+
 export function library(query = "") {
-  return request<{ items: { artist: string; album: string; title: string; path: string }[] }>(
+  return request<{ items: LibraryItem[] }>(
     `/api/library?q=${encodeURIComponent(query)}`,
   );
 }

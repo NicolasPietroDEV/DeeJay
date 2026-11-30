@@ -1,22 +1,6 @@
 from server.domain import Release
 
 
-def adapt_track_lines(lines: list[str]) -> list[str]:
-    adapted = []
-    for line in lines:
-        parts = line.split("\t")
-        if len(parts) < 4:
-            continue
-        token, artist, title = parts[0], parts[1], parts[2]
-        path = "\t".join(parts[3:])
-        mbid = token[len("mb_trackid:"):] if token.startswith("mb_trackid:") else token
-        mbid = mbid.strip()
-        if mbid:
-            adapted.append(f"mb_trackid:{mbid}\t{path}")
-        adapted.append(f"{artist}\t{title}\t{path}")
-    return adapted
-
-
 def already_in_library(lines: list[str], recording_id: str, artist: str, title: str) -> str | None:
     artist_key = " ".join(artist.lower().split())
     title_key = " ".join(title.lower().split())

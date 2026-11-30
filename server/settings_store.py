@@ -5,6 +5,15 @@ import yaml
 from server.domain import DeejaySettings
 
 DEFAULT_PATH = "$albumartist/$album%aunique{}/$track $title"
+AUDIO_FORMATS = ("original", "mp3", "m4a", "opus", "flac", "wav")
+AUDIO_FORMAT_LABELS = {
+    "original": "Original (sem converter)",
+    "mp3": "MP3",
+    "m4a": "M4A (AAC)",
+    "opus": "Opus",
+    "flac": "FLAC",
+    "wav": "WAV",
+}
 
 
 def default_beets_text(music: Path, beets: Path) -> str:
@@ -39,7 +48,14 @@ def default_deejay_text() -> str:
 prefer_albums: true
 ban_compilations: false
 search_concurrency: 1
+audio_format: original
 """
+
+
+def checked_audio_format(value) -> str:
+    if not isinstance(value, str) or value not in AUDIO_FORMATS:
+        raise ValueError("Formato de áudio inválido.")
+    return value
 
 
 def checked_search_concurrency(value) -> int:
@@ -68,11 +84,16 @@ def load_deejay(beets: Path) -> DeejaySettings:
         concurrency = checked_search_concurrency(data.get("search_concurrency", 1))
     except ValueError:
         concurrency = 1
+    try:
+        audio_format = checked_audio_format(data.get("audio_format", "original"))
+    except ValueError:
+        audio_format = "original"
     return DeejaySettings(
         ytdlp_proxy=str(data.get("ytdlp_proxy") or ""),
         prefer_albums=bool(data.get("prefer_albums", True)),
         ban_compilations=bool(data.get("ban_compilations", False)),
         search_concurrency=concurrency,
+        audio_format=audio_format,
     )
 
 
@@ -82,6 +103,7 @@ def save_deejay(beets: Path, settings: DeejaySettings) -> None:
         "prefer_albums": settings.prefer_albums,
         "ban_compilations": settings.ban_compilations,
         "search_concurrency": checked_search_concurrency(settings.search_concurrency),
+        "audio_format": checked_audio_format(settings.audio_format),
     }
     (beets / "deejay.yaml").write_text(yaml.safe_dump(payload, sort_keys=False))
 

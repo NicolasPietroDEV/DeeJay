@@ -77,6 +77,53 @@ def test_search_reports_ban_and_second_job_warns(monkeypatch, tmp_path):
     assert any("andamento" in note for note in second.json()["warnings"])
 
 
+def test_musicbrainz_retries_a_busy_server_then_succeeds(monkeypatch, tmp_path):
+    monkeypatch.setattr("server.app.time.sleep", lambda seconds: None)
+    responses = []
+
+    class Response:
+        def __init__(self, code, headers=None):
+            self.status_code = code
+            self.headers = headers or {}
+            self.request = None
+
+        def json(self):
+            return {"releases": []}
+
+        def raise_for_status(self):
+            raise AssertionError("raise_for_status should not run for a retried status")
+
+    def fake_get(url, **kwargs):
+        responses.append(url)
+        return Response(503, {"Retry-After": "0"}) if len(responses) < 3 else Response(200)
+
+    monkeypatch.setattr("server.app.httpx.get", fake_get)
+    from server.app import _mb_get
+
+    assert _mb_get("https://musicbrainz.org/ws/2/release", {"query": "x"}) == {"releases": []}
+    assert len(responses) == 3
+
+
+def test_musicbrainz_does_not_retry_a_client_error(monkeypatch, tmp_path):
+    monkeypatch.setattr("server.app.time.sleep", lambda seconds: None)
+    calls = []
+
+    class Response:
+        status_code = 400
+        headers = {}
+        request = None
+
+        def raise_for_status(self):
+            raise RuntimeError("bad request")
+
+    monkeypatch.setattr("server.app.httpx.get", lambda *args, **kwargs: calls.append(1) or Response())
+    from server.app import _mb_get
+
+    with pytest.raises(RuntimeError, match="bad request"):
+        _mb_get("https://musicbrainz.org/ws/2/release", {})
+    assert len(calls) == 1
+
+
 def test_proxy_failure_is_not_a_missing_track(monkeypatch, tmp_path):
     monkeypatch.setenv("MUSIC_DIR", str(tmp_path / "music"))
     monkeypatch.setenv("BEETSDIR", str(tmp_path / "beets"))
@@ -103,29 +150,35 @@ def _env(monkeypatch, root: Path) -> None:
     monkeypatch.setenv("INBOX_DIR", str(root / "inbox"))
 
 
-def test_track_lines_match_with_and_without_mbid(monkeypatch, tmp_path):
+def _tagged_mp3(path: Path, **tags: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(_TINY_MP3)
+    from mutagen import File
+
+    audio = File(path, easy=True)
+    for key, value in tags.items():
+        audio[key] = value
+    audio.save()
+    return path
+
+
+def test_track_lines_come_from_the_music_folder(monkeypatch, tmp_path):
     _env(monkeypatch, tmp_path)
-    seen = []
-
-    def fake_run(args, **kwargs):
-        seen.append(list(args))
-        class Result:
-            returncode = 0
-            stdout = (
-                "mb_trackid:\tRadiohead\tParanoid Android\t/music/pa.flac\n"
-                "mb_trackid:abc\tRadiohead\tCreep\t/music/creep.flac\n"
-            )
-            stderr = ""
-        return Result()
-
-    monkeypatch.setattr("server.app.subprocess.run", fake_run)
+    music = tmp_path / "music"
+    tagged = _tagged_mp3(
+        music / "Radiohead" / "OK Computer" / "02 Paranoid Android.mp3",
+        artist="Radiohead", album="OK Computer", title="Paranoid Android",
+        musicbrainz_trackid="abc",
+    )
+    untagged = music / "Radiohead" / "OK Computer" / "03 Subterranean Homesick Alien.mp3"
+    untagged.write_bytes(b"not really audio")
     from server.app import Deps
 
     lines = Deps().track_lines()
-    assert seen and seen[0][:2] == ["beet", "ls"] and "-a" not in seen[0]
     assert any(line.startswith("Radiohead\tParanoid Android\t") for line in lines)
-    assert already_in_library(lines, "", "Radiohead", "Paranoid Android") == "/music/pa.flac"
-    assert already_in_library(lines, "abc", "Nope", "Nope") == "/music/creep.flac"
+    assert already_in_library(lines, "", "Radiohead", "Paranoid Android") == str(tagged)
+    assert already_in_library(lines, "abc", "Nope", "Nope") == str(tagged)
+    assert already_in_library(lines, "", "Radiohead", "Subterranean Homesick Alien") == str(untagged)
 
 
 def test_candidate_stderr_proxy_is_not_a_miss(monkeypatch, tmp_path):
@@ -268,35 +321,32 @@ def test_invalid_config_leaves_both_settings_files(monkeypatch, tmp_path):
         assert (beets / "config.yaml").read_text() == broken
 
 
-def test_library_command_lists_items(monkeypatch, tmp_path):
+def test_library_lists_files_from_the_music_folder(monkeypatch, tmp_path):
     _env(monkeypatch, tmp_path)
-    seen = []
-
-    def fake_run(args, **kwargs):
-        seen.append(list(args))
-        return _completed(0, out="Radiohead\tOK Computer\tAirbag\t/music/airbag.flac\n")
-
-    monkeypatch.setattr("server.app.subprocess.run", fake_run)
-    from server.app import Deps
-
-    lines = Deps().library_lines()
-    assert seen[0][:3] == ["beet", "ls", "-f"]
-    assert "-a" not in seen[0]
-    assert seen[0][3] == "$artist\t$album\t$title\t$path"
-    assert lines == ["Radiohead\tOK Computer\tAirbag\t/music/airbag.flac"]
-
-    class Api:
-        def library_lines(self):
-            return lines
-
+    music = tmp_path / "music"
+    path = _tagged_mp3(
+        music / "Radiohead" / "OK Computer" / "01 Airbag.mp3",
+        artist="Radiohead", album="OK Computer", title="Airbag",
+        tracknumber="1", date="1997", musicbrainz_albumid="rel-ok",
+    )
     monkeypatch.setattr("server.app.shutil.which", lambda name: "/usr/bin/tool")
-    client = TestClient(create_app(Api()))
-    assert client.get("/api/library").json() == {"items": [{
+    client = TestClient(create_app())
+    body = client.get("/api/library").json()
+    assert body["items"] == [{
         "artist": "Radiohead",
         "album": "OK Computer",
+        "album_artist": "Radiohead",
         "title": "Airbag",
-        "path": "/music/airbag.flac",
-    }]}
+        "path": str(path),
+        "track": "1",
+        "date": "1997",
+        "album_id": "rel-ok",
+        "duration": body["items"][0]["duration"],
+        "cover_url": "https://coverartarchive.org/release/rel-ok/front-250",
+    }]
+    needle = client.get("/api/library", params={"q": "airbag"}).json()["items"]
+    assert [item["title"] for item in needle] == ["Airbag"]
+    assert client.get("/api/library", params={"q": "amnesiac"}).json()["items"] == []
 
 
 def test_default_job_passes_download_tags(monkeypatch, tmp_path):
@@ -306,8 +356,12 @@ def test_default_job_passes_download_tags(monkeypatch, tmp_path):
     recorded = {}
     started = threading.Event()
 
-    def fake_run_job(self, job_id, run_command, existing_paths, duplicate_action, beets_text, write_tags=None, proxy=""):
+    def fake_run_job(
+        self, job_id, run_command, existing_paths, duplicate_action, beets_text,
+        write_tags=None, proxy="", audio_format="original",
+    ):
         recorded["write_tags"] = write_tags
+        recorded["audio_format"] = audio_format
         started.set()
 
     monkeypatch.setattr("server.jobs.JobStore.run_job", fake_run_job)
@@ -479,6 +533,93 @@ def test_settings_search_concurrency_get_put_and_reject_string(monkeypatch, tmp_
     assert rejected.json()["detail"] == "Buscas simultâneas deve ser 1 ou 2."
     assert (beets / "deejay.yaml").read_text() == before_reject
     assert load_deejay(beets).search_concurrency == 2
+
+
+def test_retry_track_endpoint_downloads_one_track_with_the_audio_format(monkeypatch, tmp_path):
+    _env(monkeypatch, tmp_path)
+    monkeypatch.setattr("server.app.shutil.which", lambda name: "/usr/bin/tool")
+    beets = tmp_path / "beets"
+    beets.mkdir()
+    (beets / "config.yaml").write_text("import:\n  duplicate_action: skip\n")
+    from server.jobs import JobStore
+
+    store = JobStore(beets / "jobs.json")
+    job = store.create_job("rel", [{
+        "recording_id": "rec",
+        "title": "A",
+        "artist": "Artist",
+        "url": "https://music.youtube.com/watch?v=a",
+        "selected": True,
+    }])
+    job["status"] = "failed"
+    job["tracks"][0]["state"] = "failed"
+    store._replace(job)
+    calls = []
+    folder = tmp_path / "inbox" / job["id"]
+
+    class Deps:
+        def library_lines(self):
+            return []
+
+        def settings(self):
+            return DeejaySettings("", True, False, 1, "mp3")
+
+        def beets_text(self):
+            return (beets / "config.yaml").read_text()
+
+        def catalog_done(self):
+            return True
+
+        def run_command(self, args):
+            calls.append(list(args))
+            if args[0] == "yt-dlp":
+                folder.mkdir(parents=True, exist_ok=True)
+                (folder / "rec.mp3").write_bytes(b"audio")
+                return 0
+            for path in folder.glob("*.mp3"):
+                path.unlink()
+            return 0
+
+    client = TestClient(create_app(Deps()))
+    response = client.post(f"/api/jobs/{job['id']}/retry-track", json={"recording_id": "rec"})
+    assert response.status_code == 200
+    deadline = time.time() + 3
+    saved = {}
+    while time.time() < deadline:
+        saved = client.get(f"/api/jobs/{job['id']}").json()
+        if saved["status"] in {"done", "failed"}:
+            break
+        time.sleep(0.02)
+    assert saved["status"] == "done"
+    downloads = [args for args in calls if args[0] == "yt-dlp"]
+    assert len(downloads) == 1
+    assert "--audio-format" in downloads[0]
+    assert downloads[0][downloads[0].index("--audio-format") + 1] == "mp3"
+
+
+def test_retry_track_endpoint_rejects_a_running_job(monkeypatch, tmp_path):
+    _env(monkeypatch, tmp_path)
+    monkeypatch.setattr("server.app.shutil.which", lambda name: "/usr/bin/tool")
+    beets = tmp_path / "beets"
+    beets.mkdir()
+    from server.jobs import JobStore
+
+    class Deps:
+        def settings(self):
+            return DeejaySettings("", True, False)
+
+        def beets_text(self):
+            return "import:\n  duplicate_action: skip\n"
+
+    client = TestClient(create_app(Deps()))
+    job = JobStore(beets / "jobs.json").create_job("rel", [{
+        "recording_id": "rec",
+        "title": "A",
+        "url": "https://music.youtube.com/watch?v=a",
+        "selected": True,
+    }])
+    response = client.post(f"/api/jobs/{job['id']}/retry-track", json={"recording_id": "rec"})
+    assert response.status_code == 409
 
 
 def test_unreadable_config_fails_job_without_commands(monkeypatch, tmp_path):
@@ -681,7 +822,10 @@ def test_release_header_comes_from_one_lookup(monkeypatch, tmp_path):
     client = TestClient(create_app(Deps()))
     response = client.get("/api/releases/rel-1")
     body = response.json()
-    assert body["release"] == {"title": "OK Computer", "artist": "Radiohead", "date": "1997-05-21"}
+    assert body["release"] == {
+        "title": "OK Computer", "artist": "Radiohead", "date": "1997-05-21",
+        "cover_url": "https://coverartarchive.org/release/rel-1/front-500",
+    }
     assert [track["recording_id"] for track in body["tracks"]] == ["rec-1"]
     assert calls == ["rel-1"]
 
@@ -699,7 +843,10 @@ def test_release_without_lookup_returns_an_empty_header(monkeypatch, tmp_path):
 
     client = TestClient(create_app(Deps()))
     body = client.get("/api/releases/rel").json()
-    assert body["release"] == {"title": "", "artist": "", "date": ""}
+    assert body["release"] == {
+        "title": "", "artist": "", "date": "",
+        "cover_url": "https://coverartarchive.org/release/rel/front-500",
+    }
     assert body["tracks"][0]["title"] == "A"
 
 
@@ -728,7 +875,10 @@ def test_get_release_fetches_musicbrainz_once(monkeypatch, tmp_path):
     client = TestClient(create_app())
     body = client.get("/api/releases/rel-1").json()
     assert calls == ["https://musicbrainz.org/ws/2/release/rel-1"]
-    assert body["release"] == {"title": "OK Computer", "artist": "Radiohead", "date": "1997-05-21"}
+    assert body["release"] == {
+        "title": "OK Computer", "artist": "Radiohead", "date": "1997-05-21",
+        "cover_url": "https://coverartarchive.org/release/rel-1/front-500",
+    }
     assert body["tracks"][0]["recording_id"] == "rec-1"
     assert body["tracks"][0]["length_seconds"] == 1
 
