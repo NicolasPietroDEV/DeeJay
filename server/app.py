@@ -7,6 +7,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from urllib.parse import quote, urlencode
 
 import httpx
 import yaml
@@ -44,8 +45,11 @@ _AUDIO_SUFFIXES = {".flac", ".mp3", ".m4a", ".ogg", ".opus", ".wav", ".aac", ".w
 _ROOT = Path(__file__).resolve().parents[1]
 _YTDLP_SLOTS = threading.BoundedSemaphore(2)
 _RETRY_STATUS = {429, 500, 502, 503, 504}
-_MB_ATTEMPTS = 5
-_MB_BASE_DELAY = 0.8
+_MB_CACHE: dict[tuple, tuple[float, dict]] = {}
+_MB_CACHE_LOCK = threading.Lock()
+_MB_CACHE_TTL = 600
+_MB_ATTEMPTS = 6
+_MB_BASE_DELAY = 1.5
 
 
 class ProxyError(Exception):
@@ -68,13 +72,19 @@ def _mb_get(url: str, params: dict):
     throttles. A 503 still happens under load: retry with exponential backoff
     and honour Retry-After instead of failing the whole search.
     """
+    key = (url, tuple(sorted((name, str(value)) for name, value in params.items())))
+    with _MB_CACHE_LOCK:
+        cached = _MB_CACHE.get(key)
+        if cached is not None and cached[0] > time.monotonic():
+            return cached[1]
     delay = _MB_BASE_DELAY
     last_error: Exception | None = None
     for attempt in range(_MB_ATTEMPTS):
         try:
+            # MusicBrainz treats "+" and "%20" differently in search queries.
+            target = f"{url}?{urlencode(params, quote_via=quote)}"
             response = httpx.get(
-                url,
-                params=params,
+                target,
                 headers={"User-Agent": _USER_AGENT},
                 timeout=30,
                 follow_redirects=True,
@@ -83,7 +93,12 @@ def _mb_get(url: str, params: dict):
             last_error = exc
         else:
             if response.status_code < 400:
-                return response.json()
+                payload = response.json()
+                with _MB_CACHE_LOCK:
+                    if len(_MB_CACHE) > 256:
+                        _MB_CACHE.pop(next(iter(_MB_CACHE)))
+                    _MB_CACHE[key] = (time.monotonic() + _MB_CACHE_TTL, payload)
+                return payload
             if response.status_code not in _RETRY_STATUS:
                 response.raise_for_status()
             wait = _retry_after(response.headers.get("Retry-After"))
@@ -93,12 +108,13 @@ def _mb_get(url: str, params: dict):
                 response=response,
             )
             if attempt + 1 < _MB_ATTEMPTS:
-                time.sleep(wait if wait is not None else delay + random.uniform(0, 0.4))
-            delay = min(delay * 2, 15.0)
+                # global overload usually sends Retry-After: 1; retry quickly
+                time.sleep(min(wait, 5.0) if wait is not None else delay + random.uniform(0, 0.4))
+            delay = min(delay * 1.8, 12.0)
             continue
         if attempt + 1 < _MB_ATTEMPTS:
             time.sleep(delay + random.uniform(0, 0.4))
-        delay = min(delay * 2, 15.0)
+        delay = min(delay * 1.8, 12.0)
     raise last_error or RuntimeError("MusicBrainz indisponível")
 
 

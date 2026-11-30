@@ -1,3 +1,4 @@
+import pytest
 import time
 
 import server.musicbrainz as musicbrainz
@@ -180,3 +181,32 @@ def test_duplicate_editions_keep_official_then_earliest_date():
     assert found[0].date == "1997-05-21"
     assert found[0].matched_track == "Paranoid Android"
     assert found[1].track_count == 12
+
+
+def test_one_failed_search_endpoint_keeps_the_other_results():
+    def get_json(url, params):
+        if url.endswith("/release"):
+            raise RuntimeError("busy")
+        return {"recordings": [{
+            "title": "Paranoid Android",
+            "releases": [{
+                "id": "ok", "title": "OK Computer", "date": "1997-05-21", "status": "Official",
+                "artist-credit": [{"name": "Radiohead"}], "track-count": 12,
+                "release-group": {"primary-type": "Album"},
+            }],
+        }]}
+
+    musicbrainz._LAST = 0
+    found, emptied = search_releases("paranoid", get_json, DeejaySettings("", True, False))
+    assert [item.mbid for item in found] == ["ok"]
+    assert found[0].matched_track == "Paranoid Android"
+    assert emptied is False
+
+
+def test_both_search_endpoints_failing_raises():
+    def get_json(url, params):
+        raise RuntimeError("busy")
+
+    musicbrainz._LAST = 0
+    with pytest.raises(RuntimeError, match="busy"):
+        search_releases("paranoid", get_json, DeejaySettings("", True, False))

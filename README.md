@@ -146,7 +146,7 @@ python -m pytest -q
 cd web && npm test -- --run
 ```
 
-Nesta árvore: **95** testes pytest e **39** testes Vitest.
+Nesta árvore: **97** testes pytest e **39** testes Vitest.
 
 ## Estrutura do projeto
 
