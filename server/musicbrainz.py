@@ -1,17 +1,21 @@
+import re
+import threading
 import time
 
 from server.domain import DeejaySettings, Release, Track
 from server.listing import order_releases, visible_releases
 
 _LAST = 0.0
+_SLOT = threading.Lock()
 
 
 def _throttle():
     global _LAST
-    wait = 1.0 - (time.monotonic() - _LAST)
-    if wait > 0:
-        time.sleep(wait)
-    _LAST = time.monotonic()
+    with _SLOT:
+        wait = 1.5 - (time.monotonic() - _LAST)
+        if wait > 0:
+            time.sleep(wait)
+        _LAST = time.monotonic()
 
 
 def _label(value: str) -> str:
@@ -20,6 +24,15 @@ def _label(value: str) -> str:
 
 def _same(left: str, right: str) -> bool:
     return _label(left) == _label(right)
+
+
+def _plain_query(value: str) -> str:
+    terms = []
+    for term in value.split():
+        cleaned = re.sub(r'[()\[\]{}^"~*?:\\!]', "", term).strip("+-")
+        if cleaned and cleaned.upper() not in {"AND", "OR", "NOT"}:
+            terms.append(cleaned)
+    return " AND ".join(terms) if len(terms) > 1 else value.strip()
 
 
 def _quote(value: str) -> str:
@@ -94,6 +107,25 @@ def _remember(found: dict[str, Release], raw: dict, track: str | None) -> None:
         found[raw["id"]] = Release(**{**current.__dict__, "matched_track": track})
 
 
+def _relevance(item: Release, terms: tuple[str, ...]) -> int:
+    text = _label(f"{item.artist} {item.title}")
+    hits = sum(1 for term in terms if term in text)
+    score = hits * 10
+    if terms and all(term in text for term in terms):
+        score += 20
+    if any(term == _label(item.artist) for term in terms):
+        score += 8
+    types = {item.primary_type.lower(), *(value.lower() for value in item.secondary_types)}
+    if "compilation" in types or _label(item.artist) in {"", "unknown", "various artists"}:
+        score -= 30
+    if "live" in types:
+        score -= 15
+    if item.matched_track:
+        track_text = _label(item.matched_track)
+        score += 3 * sum(1 for term in terms if term in track_text)
+    return score
+
+
 def _edition_rank(item: Release) -> tuple:
     return (item.status != "Official", not item.date, item.date, -item.track_count)
 
@@ -140,23 +172,27 @@ def search_releases(
             _clause("release", album),
         ) if track else ""
     elif query.strip():
-        release_query = recording_query = query
+        release_query = recording_query = _plain_query(query)
     else:
         return [], False
+
     found: dict[str, Release] = {}
-    if release_query:
+
+    def fetch_releases(text: str) -> None:
         _throttle()
         releases = get_json(
             "https://musicbrainz.org/ws/2/release",
-            {"query": release_query, "fmt": "json", "limit": 25},
+            {"query": text, "fmt": "json", "limit": 25},
         )
         for raw in releases.get("releases") or []:
             _remember(found, raw, None)
-    if recording_query:
+
+    def fetch_recordings(text: str) -> str:
         _throttle()
+        limit = 100 if not fielded and len(query.split()) > 1 else 25
         recordings = get_json(
             "https://musicbrainz.org/ws/2/recording",
-            {"query": recording_query, "fmt": "json", "limit": 25},
+            {"query": text, "fmt": "json", "limit": limit},
         )
         matched_title = ""
         for recording in recordings.get("recordings") or []:
@@ -168,11 +204,46 @@ def search_releases(
                 matched_title = title
             for raw in raws:
                 _remember(found, raw, title)
-        if fielded and matched_title and album:
-            for mbid, item in list(found.items()):
-                if item.matched_track is None and _same(item.title, album):
-                    found[mbid] = Release(**{**item.__dict__, "matched_track": matched_title})
-    ordered = order_releases(_dedupe(list(found.values())), settings.prefer_albums)[:10]
+        return matched_title
+
+    failures: list[Exception] = []
+    if fielded:
+        if release_query:
+            try:
+                fetch_releases(release_query)
+            except Exception as exc:
+                failures.append(exc)
+        if recording_query:
+            try:
+                matched_title = fetch_recordings(recording_query)
+            except Exception as exc:
+                failures.append(exc)
+                matched_title = ""
+            if matched_title and album:
+                for mbid, item in list(found.items()):
+                    if item.matched_track is None and _same(item.title, album):
+                        found[mbid] = Release(**{**item.__dict__, "matched_track": matched_title})
+    else:
+        # The release search ranks albums and artists; recordings add track matches.
+        try:
+            fetch_releases(release_query)
+        except Exception as exc:
+            failures.append(exc)
+        try:
+            fetch_recordings(recording_query)
+        except Exception as exc:
+            failures.append(exc)
+    if not found and failures:
+        raise failures[-1]
+
+    terms = tuple(dict.fromkeys(
+        word
+        for value in (query, artist, track, album)
+        for word in _label(value).split()
+    ))
+    items = _dedupe(list(found.values()))
+    items.sort(key=lambda item: _relevance(item, terms), reverse=True)
+    ordered = order_releases(items, settings.prefer_albums)[:10]
     return visible_releases(ordered, settings.ban_compilations)
 
 

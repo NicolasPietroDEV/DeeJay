@@ -1,6 +1,7 @@
 import { FormEvent, useEffect, useRef, useState } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import * as api from "../api";
+import { Cover } from "../components/Cover";
 import { TrackRow } from "../components/TrackRow";
 
 type Row = {
@@ -19,9 +20,9 @@ type Row = {
   detail: string;
 };
 
-type Header = { title: string; artist: string; year: string };
+type Header = { title: string; artist: string; year: string; cover: string };
 
-const EMPTY_HEADER: Header = { title: "", artist: "", year: "" };
+const EMPTY_HEADER: Header = { title: "", artist: "", year: "", cover: "" };
 
 function clock(seconds: number | null) {
   if (seconds == null || !Number.isFinite(seconds)) return "";
@@ -98,6 +99,7 @@ export function ReviewPage() {
           title: info.title ?? "",
           artist: info.artist ?? "",
           year: yearFrom(info.date ?? ""),
+          cover: info.cover_url ?? "",
         });
         const needle = faixa?.trim().toLowerCase() ?? null;
         setRows((album.tracks ?? []).map((track) => ({
@@ -270,18 +272,37 @@ export function ReviewPage() {
 
   return (
     <>
-      <h1>{header.title || "Álbum"}</h1>
-      {subtitle && <p className="subhead">{subtitle}</p>}
-      {error && <p className="alert" role="alert">{error}</p>}
+      <div className="release-hero">
+        <Cover src={header.cover} name={header.title || "Álbum"} size="lg" />
+        <div className="release-hero-body">
+          <p className="eyebrow">Revisão do lançamento</p>
+          <h1>{header.title || "Álbum"}</h1>
+          {subtitle && <p className="subhead">{subtitle}</p>}
+          <a
+            className="source-link"
+            href={`https://musicbrainz.org/release/${encodeURIComponent(mbid)}`}
+            target="_blank"
+            rel="noreferrer"
+          >
+            Ver no MusicBrainz
+          </a>
+        </div>
+      </div>
+      {error && (
+        <div className="alert" role="alert">
+          <p>{error}</p>
+        </div>
+      )}
       {rows.length > 0 && (
         <div className="toolbar">
-          <button className="ghost" type="button" onClick={() => setRows((current) => current.map((row) => ({ ...row, selected: true })))}>
+          <button className="ghost tiny" type="button" onClick={() => setRows((current) => current.map((row) => ({ ...row, selected: true })))}>
             Marcar todas
           </button>
-          <button className="ghost" type="button" onClick={() => setRows((current) => current.map((row) => ({ ...row, selected: false })))}>
+          <button className="ghost tiny" type="button" onClick={() => setRows((current) => current.map((row) => ({ ...row, selected: false })))}>
             Desmarcar todas
           </button>
           <span className="muted">{selectedRows.length} de {rows.length} faixas</span>
+          <span className="muted">{withUrl.length} com candidato</span>
         </div>
       )}
       <div className="tracks">
@@ -301,7 +322,9 @@ export function ReviewPage() {
                   waiting: row.status === "idle",
                   failed: row.status === "error",
                   candidate: chosen ? formatCandidate(chosen) : "",
-                  alternatives: row.candidates.filter((_, index) => index !== row.chosen).map((item) => item.title),
+                  alternatives: row.candidates
+                    .filter((_, index) => index !== row.chosen)
+                    .map((item) => ({ title: item.title, confidence: item.confidence })),
                   inLibrary: row.inLibrary,
                 }}
                 checked={row.selected}

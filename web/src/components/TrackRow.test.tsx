@@ -7,7 +7,7 @@ const base = {
   length: "6:23",
   confidence: 91,
   found: true,
-  alternatives: ["ao vivo", "radio"],
+  alternatives: [{ title: "ao vivo", confidence: 40 }, { title: "radio", confidence: null }],
   inLibrary: false,
   candidate: "Paranoid Android — Radiohead · 6:23",
 };
@@ -32,7 +32,7 @@ test("shows confidence, a missing track, and the library flag", () => {
 test("Trocar reveals the alternative and the library checkbox stays unchecked", () => {
   const onAlternative = vi.fn();
   render(<TrackRow
-    track={{ ...base, inLibrary: true, alternatives: ["ao vivo"] }}
+    track={{ ...base, inLibrary: true, alternatives: [{ title: "ao vivo", confidence: 40 }] }}
     onAlternative={onAlternative}
   >
     <input aria-label="Busca para Paranoid Android" />
@@ -42,7 +42,7 @@ test("Trocar reveals the alternative and the library checkbox stays unchecked", 
   expect(screen.queryByText("ao vivo")).not.toBeInTheDocument();
   expect(screen.queryByLabelText("Busca para Paranoid Android")).not.toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "Trocar" }));
-  fireEvent.click(screen.getByRole("button", { name: "ao vivo" }));
+  fireEvent.click(screen.getByRole("button", { name: /ao vivo/ }));
   expect(onAlternative).toHaveBeenCalledWith("ao vivo");
   expect(screen.getByLabelText("Busca para Paranoid Android")).toBeInTheDocument();
 });

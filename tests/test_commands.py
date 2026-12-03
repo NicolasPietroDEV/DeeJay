@@ -40,6 +40,16 @@ def test_download_extracts_audio_without_transcoding():
     assert "--js-runtimes" not in args
 
 
+def test_audio_format_is_optional_and_only_added_when_converting():
+    original = yt_download_args("https://music.youtube.com/watch?v=abc", Path("/o.%(ext)s"), "", [])
+    assert "--audio-format" not in original
+    mp3 = yt_download_args(
+        "https://music.youtube.com/watch?v=abc", Path("/o.%(ext)s"), "", [], audio_format="mp3",
+    )
+    assert mp3[mp3.index("-x") + 1:mp3.index("-x") + 3] == ["--audio-format", "mp3"]
+    assert mp3[-1] == "https://music.youtube.com/watch?v=abc"
+
+
 def test_js_runtime_is_download_only(monkeypatch):
     from server.commands import js_runtime_args
 

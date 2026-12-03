@@ -7,6 +7,7 @@ class DeejaySettings:
     prefer_albums: bool
     ban_compilations: bool
     search_concurrency: int = 1
+    audio_format: str = "original"
 
 
 @dataclass(frozen=True)

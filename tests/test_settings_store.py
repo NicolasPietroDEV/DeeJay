@@ -90,6 +90,20 @@ def test_form_changes_only_its_keys(tmp_path: Path):
     assert "preferred" in kept["match"]
 
 
+def test_audio_format_defaults_validates_and_round_trips(tmp_path: Path):
+    beets = tmp_path / "beets"
+    beets.mkdir()
+    (beets / "deejay.yaml").write_text("audio_format: mp3\n")
+    assert load_deejay(beets).audio_format == "mp3"
+    (beets / "deejay.yaml").write_text("audio_format: m4a\n")
+    assert load_deejay(beets).audio_format == "m4a"
+    (beets / "deejay.yaml").write_text("audio_format: ogg\n")
+    assert load_deejay(beets).audio_format == "original"
+    save_deejay(beets, DeejaySettings("", True, False, 1, "flac"))
+    assert load_deejay(beets).audio_format == "flac"
+    assert "audio_format: flac" in (beets / "deejay.yaml").read_text()
+
+
 def test_search_concurrency_defaults_clamps_and_round_trips(tmp_path: Path):
     beets = tmp_path / "beets"
     beets.mkdir()

@@ -105,7 +105,7 @@ test("choosing an alternative changes the confirmed URL and shows every warning"
         id: "job-1",
         warnings: [
           "Já existe um processo em andamento. Este também vai rodar.",
-          "A leitura da coletânea ainda não terminou. A checagem de duplicata pode estar incompleta.",
+          "A catalogação inicial do beets ainda não terminou. A checagem de duplicata pode estar incompleta.",
         ],
       }));
     }
@@ -116,10 +116,10 @@ test("choosing an alternative changes the confirmed URL and shows every warning"
   expect(await screen.findByRole("heading", { name: "OK Computer" })).toBeInTheDocument();
   expect(screen.getByText("Radiohead · 1997")).toBeInTheDocument();
   fireEvent.click(await screen.findByRole("button", { name: "Trocar" }));
-  fireEvent.click(await screen.findByRole("button", { name: "Ao vivo" }));
+  fireEvent.click(await screen.findByRole("button", { name: /Ao vivo/ }));
   fireEvent.click(screen.getByRole("button", { name: "Baixar 1 faixa" }));
   expect(await screen.findByText("Já existe um processo em andamento. Este também vai rodar.")).toBeInTheDocument();
-  expect(screen.getByText("A leitura da coletânea ainda não terminou. A checagem de duplicata pode estar incompleta.")).toBeInTheDocument();
+  expect(screen.getByText("A catalogação inicial do beets ainda não terminou. A checagem de duplicata pode estar incompleta.")).toBeInTheDocument();
   expect(screen.getByRole("heading", { name: "Processos" })).toBeInTheDocument();
   const job = calls.find((call) => call.url === "/api/jobs" && call.body);
   expect(JSON.parse(job?.body || "{}").tracks[0].url).toBe("https://music.youtube.com/watch?v=live");
@@ -228,7 +228,7 @@ test("a manual alternative chosen before candidates arrive is the submitted URL"
   fireEvent.click(await screen.findByRole("button", { name: "Trocar" }));
   fireEvent.change(screen.getByLabelText("Busca para Airbag"), { target: { value: "ao vivo" } });
   fireEvent.click(screen.getByRole("button", { name: "Buscar" }));
-  fireEvent.click(await screen.findByRole("button", { name: "Ao vivo" }));
+  fireEvent.click(await screen.findByRole("button", { name: /Ao vivo/ }));
   await act(async () => {
     releaseCandidates?.(json({ tracks: [{ recording_id: "r1", candidates: [
       candidate("https://music.youtube.com/watch?v=initial", "Inicial", 99),
@@ -320,10 +320,10 @@ test("Trocar reveals alternatives and the manual field", async () => {
   expect(await screen.findByText("Airbag")).toBeInTheDocument();
   expect(screen.queryByLabelText("Busca para Airbag")).not.toBeInTheDocument();
   expect(screen.queryByPlaceholderText("Buscar no YouTube Music")).not.toBeInTheDocument();
-  expect(screen.queryByRole("button", { name: "Ao vivo" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: /Ao vivo/ })).not.toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "Trocar" }));
   expect(screen.getByLabelText("Busca para Airbag")).toHaveAttribute("placeholder", "Buscar no YouTube Music");
-  expect(await screen.findByRole("button", { name: "Ao vivo" })).toBeInTheDocument();
+  expect(await screen.findByRole("button", { name: /Ao vivo/ })).toBeInTheDocument();
   expect(screen.getByRole("button", { name: "Buscar" })).toBeInTheDocument();
 });
 

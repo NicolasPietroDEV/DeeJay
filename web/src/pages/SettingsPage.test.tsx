@@ -20,6 +20,7 @@ const saved = {
   medium_rec_thresh: 0.25,
   plugins: ["lyrics"],
   search_concurrency: 2,
+  audio_format: "opus",
 };
 
 afterEach(() => {
@@ -47,4 +48,25 @@ test("shows the saved search concurrency and saves it as a number", async () => 
   await waitFor(() => expect(calls.some((call) => call.url === "/api/settings" && call.body)).toBe(true));
   const body = JSON.parse(calls.find((call) => call.url === "/api/settings" && call.body)?.body || "{}");
   expect(body.search_concurrency).toBe(1);
+});
+
+test("shows and saves the chosen audio format", async () => {
+  const calls: { url: string; body?: string }[] = [];
+  vi.stubGlobal("fetch", vi.fn((url: string, init?: RequestInit) => {
+    const path = String(url);
+    calls.push({ url: path, body: init?.body ? String(init.body) : undefined });
+    if (path === "/api/settings/beets") return Promise.resolve(json({ text: "plugins: []\n" }));
+    if (path === "/api/settings" && init?.method === "PUT") return Promise.resolve(json({}));
+    return Promise.resolve(json(saved));
+  }));
+  render(<SettingsPage />);
+  const select = await screen.findByRole("combobox", { name: /Formato de download/ });
+  expect(select).toHaveValue("opus");
+  expect(screen.getByRole("option", { name: "Original (melhor disponível, sem converter)" })).toBeInTheDocument();
+  fireEvent.change(select, { target: { value: "mp3" } });
+  fireEvent.click(screen.getByRole("button", { name: "Gravar ajustes" }));
+  await waitFor(() => expect(calls.some((call) => call.url === "/api/settings" && call.body)).toBe(true));
+  const body = JSON.parse(calls.find((call) => call.url === "/api/settings" && call.body)?.body || "{}");
+  expect(body.audio_format).toBe("mp3");
+  expect(await screen.findByText("Ajustes gravados.")).toBeInTheDocument();
 });

@@ -1,10 +1,13 @@
 import json
 import os
+import random
 import shutil
 import subprocess
 import tempfile
 import threading
+import time
 from pathlib import Path
+from urllib.parse import quote, urlencode
 
 import httpx
 import yaml
@@ -18,11 +21,14 @@ from server.commands import beet_catalog_args, config_for_catalog, yt_search_arg
 from server.confidence import confidence
 from server.domain import Candidate, DeejaySettings, Release, Track
 from server.jobs import JobStore
-from server.library_index import adapt_track_lines, already_in_library, mark_cataloged
+from server.library import LibraryIndex
+from server.library_index import already_in_library, mark_cataloged
 from server.musicbrainz import release_detail, search_releases
 from server.paths import beets_dir, ensure_directories, music_dir
 from server.settings_store import (
+    AUDIO_FORMATS,
     apply_form,
+    checked_audio_format,
     checked_search_concurrency,
     ensure_config_files,
     load_beets_text,
@@ -33,29 +39,83 @@ from server.settings_store import (
 
 _USER_AGENT = "DeeJay/0.1 (homelab music importer)"
 _PROXY_BODY = {"error": "proxy", "detail": "Falha no proxy. Confira o campo em Ajustes."}
-_LIBRARY_FORMAT = "$artist\t$album\t$title\t$path"
 _EDITOR_DETAIL = "O config.yaml está inválido. Corrija no editor."
 _CONFIG_LOG = "O config.yaml não pôde ser lido."
-_TRACK_FORMAT = "mb_trackid:$mb_trackid\t$artist\t$title\t$path"
 _AUDIO_SUFFIXES = {".flac", ".mp3", ".m4a", ".ogg", ".opus", ".wav", ".aac", ".webm"}
 _ROOT = Path(__file__).resolve().parents[1]
 _YTDLP_SLOTS = threading.BoundedSemaphore(2)
+_RETRY_STATUS = {429, 500, 502, 503, 504}
+_MB_CACHE: dict[tuple, tuple[float, dict]] = {}
+_MB_CACHE_LOCK = threading.Lock()
+_MB_CACHE_TTL = 600
+_MB_ATTEMPTS = 6
+_MB_BASE_DELAY = 1.5
 
 
 class ProxyError(Exception):
     pass
 
 
+def _retry_after(value: str | None) -> float | None:
+    if not value:
+        return None
+    try:
+        return min(30.0, max(0.0, float(value)))
+    except ValueError:
+        return None
+
+
 def _mb_get(url: str, params: dict):
-    response = httpx.get(
-        url,
-        params=params,
-        headers={"User-Agent": _USER_AGENT},
-        timeout=30,
-        follow_redirects=True,
-    )
-    response.raise_for_status()
-    return response.json()
+    """MusicBrainz answers 503 when its global or per-IP budget is busy.
+
+    One request per second is the documented average, so the caller already
+    throttles. A 503 still happens under load: retry with exponential backoff
+    and honour Retry-After instead of failing the whole search.
+    """
+    key = (url, tuple(sorted((name, str(value)) for name, value in params.items())))
+    with _MB_CACHE_LOCK:
+        cached = _MB_CACHE.get(key)
+        if cached is not None and cached[0] > time.monotonic():
+            return cached[1]
+    delay = _MB_BASE_DELAY
+    last_error: Exception | None = None
+    for attempt in range(_MB_ATTEMPTS):
+        try:
+            # MusicBrainz treats "+" and "%20" differently in search queries.
+            target = f"{url}?{urlencode(params, quote_via=quote)}"
+            response = httpx.get(
+                target,
+                headers={"User-Agent": _USER_AGENT},
+                timeout=30,
+                follow_redirects=True,
+            )
+        except (httpx.TimeoutException, httpx.TransportError) as exc:
+            last_error = exc
+        else:
+            if response.status_code < 400:
+                payload = response.json()
+                with _MB_CACHE_LOCK:
+                    if len(_MB_CACHE) > 256:
+                        _MB_CACHE.pop(next(iter(_MB_CACHE)))
+                    _MB_CACHE[key] = (time.monotonic() + _MB_CACHE_TTL, payload)
+                return payload
+            if response.status_code not in _RETRY_STATUS:
+                response.raise_for_status()
+            wait = _retry_after(response.headers.get("Retry-After"))
+            last_error = httpx.HTTPStatusError(
+                f"MusicBrainz respondeu {response.status_code}",
+                request=response.request,
+                response=response,
+            )
+            if attempt + 1 < _MB_ATTEMPTS:
+                # global overload usually sends Retry-After: 1; retry quickly
+                time.sleep(min(wait, 5.0) if wait is not None else delay + random.uniform(0, 0.4))
+            delay = min(delay * 1.8, 12.0)
+            continue
+        if attempt + 1 < _MB_ATTEMPTS:
+            time.sleep(delay + random.uniform(0, 0.4))
+        delay = min(delay * 1.8, 12.0)
+    raise last_error or RuntimeError("MusicBrainz indisponível")
 
 
 def _release_json(item: Release) -> dict:
@@ -69,6 +129,7 @@ def _release_json(item: Release) -> dict:
         "track_count": item.track_count,
         "matched_track": item.matched_track,
         "already_cataloged": item.already_cataloged,
+        "cover_url": f"https://coverartarchive.org/release/{item.mbid}/front-250",
     }
 
 
@@ -213,6 +274,7 @@ class _Spa(StaticFiles):
 class Deps:
     def __init__(self):
         self.beets = beets_dir()
+        self.index = LibraryIndex(music_dir())
         self._stderr = threading.local()
         self._stdout = threading.local()
 
@@ -280,17 +342,16 @@ class Deps:
         return found
 
     def library_lines(self):
-        result = _run(["beet", "ls", "-f", _LIBRARY_FORMAT])
-        return [line for line in (result.stdout or "").splitlines() if line.strip()]
+        return self.index.lines()
+
+    def library_items(self, query: str = ""):
+        return self.index.items(query)
 
     def track_lines(self):
-        result = _run(["beet", "ls", "-f", _TRACK_FORMAT])
-        raw = [line for line in (result.stdout or "").splitlines() if line.strip()]
-        return adapt_track_lines(raw)
+        return self.index.mark_lines()
 
     def album_ids(self):
-        result = _run(["beet", "ls", "-a", "-f", "$mb_albumid"])
-        return {line.strip() for line in (result.stdout or "").splitlines() if line.strip()}
+        return self.index.album_ids()
 
     def settings(self):
         return load_deejay(self.beets)
@@ -354,6 +415,8 @@ def create_app(deps=None) -> FastAPI:
             "prefer_albums": saved.prefer_albums,
             "ban_compilations": saved.ban_compilations,
             "search_concurrency": saved.search_concurrency,
+            "audio_format": saved.audio_format,
+            "audio_formats": list(AUDIO_FORMATS),
             "paths": {
                 "default": paths.get("default") or "",
                 "singleton": paths.get("singleton") or "",
@@ -390,6 +453,19 @@ def create_app(deps=None) -> FastAPI:
         data = _beets_document(deps.beets_text())
         return str((data.get("import") or {}).get("duplicate_action") or "skip")
 
+    def fail_job(job_id: str, message: str) -> None:
+        try:
+            job = store.get(job_id)
+        except StopIteration:
+            return
+        job["status"] = "failed"
+        job["log"] = message[:500]
+        for track in job.get("tracks") or []:
+            if track.get("state") in {"queued", "downloading"}:
+                track["state"] = "failed"
+                track["error"] = message[:200]
+        store._replace(job)
+
     def start_job(job_id: str, tracks: list[dict]) -> None:
         writer = write_download_tags if default_deps else None
 
@@ -404,19 +480,24 @@ def create_app(deps=None) -> FastAPI:
                     failed["log"] = _CONFIG_LOG
                     store._replace(failed)
                     return
-                lookup = getattr(deps, "release", None)
-                if lookup is not None:
-                    header, found = lookup(store.get(job_id)["release_mbid"])
-                    _stamp_release(store, job_id, header, found)
-                store.run_job(
-                    job_id,
-                    deps.run_command,
-                    existing_paths(tracks),
-                    action,
-                    text,
-                    write_tags=writer,
-                    proxy=deps.settings().ytdlp_proxy,
-                )
+                try:
+                    lookup = getattr(deps, "release", None)
+                    if lookup is not None:
+                        header, found = lookup(store.get(job_id)["release_mbid"])
+                        _stamp_release(store, job_id, header, found)
+                    settings = deps.settings()
+                    store.run_job(
+                        job_id,
+                        deps.run_command,
+                        existing_paths(tracks),
+                        action,
+                        text,
+                        write_tags=writer,
+                        proxy=settings.ytdlp_proxy,
+                        audio_format=settings.audio_format,
+                    )
+                except Exception as exc:
+                    fail_job(job_id, f"Erro inesperado: {exc}")
 
         threading.Thread(target=run, daemon=True).start()
 
@@ -428,8 +509,11 @@ def create_app(deps=None) -> FastAPI:
     def search(q: str = "", artist: str = "", track: str = "", album: str = ""):
         try:
             releases, hidden = deps.search(q, artist, track, album)
-        except Exception as exc:
-            return JSONResponse(status_code=502, content={"error": str(exc)})
+        except Exception:
+            return JSONResponse(status_code=502, content={
+                "error": "musicbrainz",
+                "detail": "O MusicBrainz não respondeu. Tente de novo em alguns segundos.",
+            })
         return {
             "releases": [_release_json(item) for item in releases],
             "hidden_by_ban": hidden,
@@ -448,6 +532,7 @@ def create_app(deps=None) -> FastAPI:
                 "title": header.get("title") or "",
                 "artist": header.get("artist") or "",
                 "date": header.get("date") or "",
+                "cover_url": f"https://coverartarchive.org/release/{mbid}/front-500",
             },
             "tracks": [
                 {
@@ -531,24 +616,81 @@ def create_app(deps=None) -> FastAPI:
     def retry_import(job_id: str):
         return guarded(job_id, store.retry_import)
 
+    @app.post("/api/jobs/{job_id}/retry-track")
+    def retry_track(job_id: str, body: dict):
+        job = job_or_404(job_id)
+        recording_id = str(body.get("recording_id") or "")
+        track = next(
+            (item for item in job["tracks"] if item.get("recording_id") == recording_id),
+            None,
+        )
+        if track is None or not track.get("url"):
+            raise HTTPException(status_code=404, detail="track not found")
+        if job["status"] in {"queued", "downloading", "aguardando_confirmacao", "importing"}:
+            raise HTTPException(status_code=409, detail="job is still running")
+        pending = [
+            item for item in job["tracks"]
+            if item is track or item.get("state") == "downloaded"
+        ]
+        track["state"] = "queued"
+        track.pop("error", None)
+        job["status"] = "queued"
+        job["log"] = ""
+        store._replace(job)
+
+        def run():
+            with lock:
+                try:
+                    action = duplicate_action()
+                    text = deps.beets_text()
+                    settings = deps.settings()
+                except ValueError:
+                    failed = store.get(job_id)
+                    failed["status"] = "failed"
+                    failed["log"] = _CONFIG_LOG
+                    store._replace(failed)
+                    return
+                writer = write_download_tags if default_deps else None
+                try:
+                    store.retry_track(
+                        job_id,
+                        recording_id,
+                        deps.run_command,
+                        existing_paths(pending),
+                        action,
+                        text,
+                        write_tags=writer,
+                        proxy=settings.ytdlp_proxy,
+                        audio_format=settings.audio_format,
+                    )
+                except Exception as exc:
+                    fail_job(job_id, f"Erro inesperado: {exc}")
+
+        threading.Thread(target=run, daemon=True).start()
+        return store.get(job_id)
+
     @app.get("/api/library")
     def library(q: str = ""):
-        needle = q.casefold()
-        items = []
-        for line in deps.library_lines():
-            parts = line.split("\t")
-            if len(parts) < 4:
-                continue
-            item = {
-                "artist": parts[0],
-                "album": parts[1],
-                "title": parts[2],
-                "path": "\t".join(parts[3:]),
-            }
-            if needle and needle not in " ".join(item.values()).casefold():
-                continue
-            items.append(item)
-        return {"items": items}
+        items = getattr(deps, "library_items", None)
+        if items is not None:
+            found = items(q)
+        else:
+            needle = q.casefold()
+            found = []
+            for line in deps.library_lines():
+                parts = line.split("\t")
+                if len(parts) < 4:
+                    continue
+                item = {
+                    "artist": parts[0],
+                    "album": parts[1],
+                    "title": parts[2],
+                    "path": "\t".join(parts[3:]),
+                }
+                if needle and needle not in " ".join(item.values()).casefold():
+                    continue
+                found.append(item)
+        return {"items": found}
 
     @app.get("/api/settings")
     def get_settings():
@@ -571,11 +713,19 @@ def create_app(deps=None) -> FastAPI:
                 return JSONResponse(status_code=400, content={"error": "invalid", "detail": str(exc)})
         else:
             concurrency = current.search_concurrency
+        if "audio_format" in body:
+            try:
+                audio_format = checked_audio_format(body["audio_format"])
+            except ValueError as exc:
+                return JSONResponse(status_code=400, content={"error": "invalid", "detail": str(exc)})
+        else:
+            audio_format = current.audio_format
         deps.save_settings(DeejaySettings(
             ytdlp_proxy=str(body.get("ytdlp_proxy", current.ytdlp_proxy)),
             prefer_albums=bool(body.get("prefer_albums", current.prefer_albums)),
             ban_compilations=bool(body.get("ban_compilations", current.ban_compilations)),
             search_concurrency=concurrency,
+            audio_format=audio_format,
         ))
         deps.save_beets_text(updated)
         return settings_payload()

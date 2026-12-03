@@ -260,12 +260,96 @@ def test_skipped_tracks_are_not_downloaded(tmp_path: Path):
 def test_warnings_for_active_job_and_incomplete_catalog(tmp_path: Path):
     store = JobStore(tmp_path / "jobs.json")
     assert store.warnings(False) == [
-        "A leitura da coletânea ainda não terminou. A checagem de duplicata pode estar incompleta."
+        "A catalogação inicial do beets ainda não terminou. A checagem de duplicata pode estar incompleta."
     ]
     store.create_job("rel", [])
     assert store.warnings(True) == [
         "Já existe um processo em andamento. Este também vai rodar."
     ]
+
+
+def test_retry_track_downloads_only_the_failed_track_and_reimports(tmp_path: Path):
+    store = JobStore(tmp_path / "jobs.json")
+    job = store.create_job("rel", [
+        _track("a", "https://music.youtube.com/watch?v=a"),
+        _track("b", "https://music.youtube.com/watch?v=b"),
+    ])
+    folder = inbox_dir() / job["id"]
+    attempts = []
+
+    def run_command(args):
+        if args[0] == "yt-dlp":
+            attempts.append(args[-1])
+            if args[-1].endswith("v=b"):
+                return 1
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / "a.opus").write_bytes(b"audio")
+            return 0
+        for path in folder.glob("*.opus"):
+            path.unlink()
+        return 0
+
+    store.run_job(job["id"], run_command, [], "skip", _SKIP)
+    assert store.get(job["id"])["status"] == "done_with_failures"
+
+    def retry_command(args):
+        if args[0] == "yt-dlp":
+            attempts.append(args[-1])
+            (folder / "b.opus").write_bytes(b"audio")
+            return 0
+        for path in folder.glob("*.opus"):
+            path.unlink()
+        return 0
+
+    store.retry_track(job["id"], "b", retry_command, [], "skip", _SKIP)
+    saved = store.get(job["id"])
+    assert saved["status"] == "done"
+    assert {track["recording_id"]: track["state"] for track in saved["tracks"]} == {
+        "a": "downloaded",
+        "b": "downloaded",
+    }
+    assert attempts == [
+        "https://music.youtube.com/watch?v=a",
+        "https://music.youtube.com/watch?v=b",
+        "https://music.youtube.com/watch?v=b",
+    ]
+
+
+def test_retry_track_reports_a_second_failure_without_reimport(tmp_path: Path):
+    store = JobStore(tmp_path / "jobs.json")
+    job = store.create_job("rel", [_track("a")])
+
+    store.run_job(job["id"], lambda args: 1, [], "skip", _SKIP)
+    calls = []
+
+    def retry(args):
+        calls.append(args)
+        return 1
+
+    store.retry_track(job["id"], "a", retry, [], "skip", _SKIP)
+    saved = store.get(job["id"])
+    assert saved["status"] == "failed"
+    assert [args[0] for args in calls] == ["yt-dlp"]
+
+
+def test_mark_interrupted_resets_unfinished_track_states(tmp_path: Path):
+    path = tmp_path / "jobs.json"
+    store = JobStore(path)
+    job = store.create_job("rel", [
+        _track("a", "https://music.youtube.com/watch?v=a"),
+        _track("b", "https://music.youtube.com/watch?v=b"),
+    ])
+    job["status"] = "downloading"
+    job["tracks"][0]["state"] = "downloaded"
+    job["tracks"][1]["state"] = "downloading"
+    store._replace(job)
+    store.mark_interrupted()
+    saved = store.get(job["id"])
+    assert saved["status"] == "interrupted"
+    assert [track["state"] for track in saved["tracks"]] == ["downloaded", "failed"]
+    assert "Interrompido" in saved["tracks"][1]["error"]
+    store.retry_import(job["id"], lambda args: 0, _SKIP)
+    assert store.get(job["id"])["status"] in {"done", "failed"}
 
 
 def test_mark_interrupted_stops_only_active_jobs(tmp_path: Path):

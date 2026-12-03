@@ -137,11 +137,36 @@ class JobStore:
         if any(job["status"] in ACTIVE for job in self._all()):
             notes.append("Já existe um processo em andamento. Este também vai rodar.")
         if not catalog_done:
-            notes.append("A leitura da coletânea ainda não terminou. A checagem de duplicata pode estar incompleta.")
+            notes.append("A catalogação inicial do beets ainda não terminou. A checagem de duplicata pode estar incompleta.")
         return notes
 
+    def _download(
+        self, job, track, folder: Path, run_command, tag, proxy: str, audio_format: str
+    ) -> int:
+        output = folder / f"{track['recording_id']}.%(ext)s"
+        code = run_command(yt_download_args(track["url"], output, proxy, audio_format=audio_format))
+        if code:
+            track["state"] = "failed"
+            track["error"] = _download_error(run_command)
+            return code
+        track["state"] = "downloaded"
+        track.pop("error", None)
+        tags = {key: track[key] for key in _TAG_KEYS if key in track}
+        tags["musicbrainz_albumid"] = job["release_mbid"]
+        tags["musicbrainz_trackid"] = track["recording_id"]
+        tag(output, tags)
+        return 0
+
     def run_job(
-        self, job_id, run_command, existing_paths, duplicate_action, beets_text, write_tags=None, proxy: str = ""
+        self,
+        job_id,
+        run_command,
+        existing_paths,
+        duplicate_action,
+        beets_text,
+        write_tags=None,
+        proxy: str = "",
+        audio_format: str = "original",
     ) -> None:
         tag = write_tags or _write_nothing
         job = self.get(job_id)
@@ -154,20 +179,12 @@ class JobStore:
         for track in job["tracks"]:
             if track["state"] == "skipped":
                 continue
-            output = folder / f"{track['recording_id']}.%(ext)s"
-            code = run_command(yt_download_args(track["url"], output, proxy))
-            if code:
-                track["state"] = "failed"
-                track["error"] = _download_error(run_command)
-            else:
-                track["state"] = "downloaded"
+            track["state"] = "downloading"
+            self._replace(job)
+            code = self._download(job, track, folder, run_command, tag, proxy, audio_format)
+            self._replace(job)
             failed = failed or code != 0
             succeeded = succeeded or code == 0
-            if code == 0:
-                tags = {key: track[key] for key in _TAG_KEYS if key in track}
-                tags["musicbrainz_albumid"] = job["release_mbid"]
-                tags["musicbrainz_trackid"] = track["recording_id"]
-                tag(output, tags)
         job["had_failure"] = failed
         if not succeeded:
             job["status"] = "failed"
@@ -187,26 +204,82 @@ class JobStore:
 
     def confirm_delete(self, job_id, run_command, beets_text) -> None:
         job = self.get(job_id)
-        self._import(job, run_command, beets_text, job["pending_action"], job["had_failure"])
+        self._import(
+            job, run_command, beets_text,
+            job.get("pending_action") or "skip", bool(job.get("had_failure")),
+        )
 
     def skip_duplicates(self, job_id, run_command, beets_text) -> None:
         job = self.get(job_id)
-        self._import(job, run_command, beets_text, "skip", job["had_failure"])
+        self._import(job, run_command, beets_text, "skip", bool(job.get("had_failure")))
 
     def retry_import(self, job_id, run_command, beets_text) -> None:
         job = self.get(job_id)
-        self._import(job, run_command, beets_text, "skip", job["had_failure"])
+        self._import(job, run_command, beets_text, "skip", bool(job.get("had_failure")))
+
+    def retry_track(
+        self,
+        job_id,
+        recording_id,
+        run_command,
+        existing_paths,
+        duplicate_action,
+        beets_text,
+        write_tags=None,
+        proxy: str = "",
+        audio_format: str = "original",
+    ) -> None:
+        tag = write_tags or _write_nothing
+        job = self.get(job_id)
+        track = next(
+            (item for item in job["tracks"] if item.get("recording_id") == recording_id),
+            None,
+        )
+        if track is None or not track.get("url"):
+            raise KeyError(recording_id)
+        track["state"] = "queued"
+        track.pop("error", None)
+        job["status"] = "downloading"
+        job["log"] = ""
+        self._replace(job)
+        folder = inbox_dir() / job_id
+        folder.mkdir(parents=True, exist_ok=True)
+        code = self._download(job, track, folder, run_command, tag, proxy, audio_format)
+        job["had_failure"] = any(item["state"] == "failed" for item in job["tracks"])
+        self._replace(job)
+        if code:
+            imported = any(
+                item["state"] == "downloaded" and item is not track for item in job["tracks"]
+            )
+            job["status"] = "done_with_failures" if imported else "failed"
+            job["log"] = track.get("error") or "yt-dlp failed"
+            self._replace(job)
+            return
+        if duplicate_action in DESTRUCTIVE and existing_paths:
+            job["status"] = "aguardando_confirmacao"
+            job["deletion"] = _with_empty_parents(existing_paths)
+            job["pending_action"] = duplicate_action
+            job["beets_text"] = beets_text
+            self._replace(job)
+            return
+        self._import(job, run_command, beets_text, duplicate_action, job["had_failure"])
 
     def mark_interrupted(self) -> None:
         with self._lock:
             jobs = self._all()
             for job in jobs:
-                if job["status"] in ACTIVE:
-                    job["status"] = "interrupted"
+                if job["status"] not in ACTIVE:
+                    continue
+                job["status"] = "interrupted"
+                for track in job.get("tracks") or []:
+                    if track.get("state") in {"queued", "downloading"}:
+                        track["state"] = "failed"
+                        track["error"] = "Interrompido. Use Baixar de novo."
             self._save(jobs)
 
     def _import(self, job, run_command, beets_text, action, had_failure) -> None:
         folder = inbox_dir() / job["id"]
+        folder.mkdir(parents=True, exist_ok=True)
         config = folder / "import-config.yaml"
         config.write_text(config_for_new_import(beets_text, action))
         job["status"] = "importing"
